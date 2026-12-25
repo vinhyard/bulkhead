@@ -2,7 +2,9 @@ package standin_test
 
 import (
 	"context"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
@@ -15,6 +17,17 @@ var programs = map[string]standin.Program{
 		if _, err := io.Copy(c.Stdout, c.Stdin); err != nil {
 			return 1
 		}
+		return 0
+	},
+	"tail": func(ctx context.Context, g *standin.Guest, c engine.Command) int {
+		data, err := g.Files.ReadFile(strings.TrimPrefix(c.Args[2], "/"))
+		if err != nil {
+			return 1
+		}
+		if _, err := c.Stdout.Write(data); err != nil {
+			return 1
+		}
+		<-ctx.Done()
 		return 0
 	},
 	"false": func(context.Context, *standin.Guest, engine.Command) int { return 1 },
@@ -87,5 +100,102 @@ func TestGuestReachesOnlyWhatItsLimitsAllow(t *testing.T) {
 				t.Errorf("%s: %v allowed %t, want %t", step.name, r, reached[r], step.allowed[r])
 			}
 		}
+	}
+}
+
+// Goal: everything above the engine runs without a VM. Recovery after a crash
+// does so only if a guest is found as the killed daemon left it, and one after a
+// restart only if a resumed guest still reaches the gateway.
+func TestAReopenedStandInKnowsItsGuests(t *testing.T) {
+	var gateway, otherPort bool
+	programs := map[string]standin.Program{
+		"try": func(_ context.Context, g *standin.Guest, _ engine.Command) int {
+			gateway = g.Allowed("POST", standin.HostName, 18080)
+			otherPort = g.Allowed("POST", standin.HostName, 22)
+			return 0
+		},
+	}
+	options := engine.Options{StateDir: t.TempDir()}
+	reopen := func() *standin.Engine {
+		e, err := standin.New(options, programs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	reaches := func(when string, e *standin.Engine) {
+		t.Helper()
+		gateway, otherPort = false, true
+		if _, err := e.Exec(t.Context(), "guest", engine.Command{Args: []string{"try"}}); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if !gateway || otherPort {
+			t.Errorf("%s: gateway allowed %t, another port %t; want true, false", when, gateway, otherPort)
+		}
+	}
+	killed := reopen()
+	if err := killed.Create(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := killed.SetNetwork(t.Context(), "guest", engine.Network{GatewayPort: 18080}); err != nil {
+		t.Fatal(err)
+	}
+
+	// No Close: the daemon was killed.
+	after := reopen()
+	other := spec
+	other.Name = "other"
+	if err := after.Create(t.Context(), other); !errors.Is(err, engine.ErrBusy) {
+		t.Errorf("create beside a guest a killed daemon left running: got %v, want ErrBusy", err)
+	}
+	reaches("after a kill", after)
+
+	if err := after.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := reopen()
+	if err := restarted.Start(t.Context(), "guest"); err != nil {
+		t.Fatal(err)
+	}
+	reaches("after Close and Start", restarted)
+}
+
+// Goal: everything above the engine runs without a VM. A run is stopped at its
+// limit by stopping its guest, so nothing in it may get out after that.
+func TestAStoppedGuestReachesNothing(t *testing.T) {
+	started := make(chan bool, 1)
+	after := true
+	e, err := standin.New(engine.Options{StateDir: t.TempDir()}, map[string]standin.Program{
+		"agent": func(ctx context.Context, g *standin.Guest, _ engine.Command) int {
+			started <- g.Allowed("POST", standin.HostName, 18080)
+			<-ctx.Done()
+			after = g.Allowed("POST", standin.HostName, 18080)
+			return 0
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited := spec
+	limited.Network.GatewayPort = 18080
+	if err := e.Create(t.Context(), limited); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		_, err := e.Exec(t.Context(), "guest", engine.Command{Args: []string{"agent"}})
+		ended <- err
+	}()
+	if !<-started {
+		t.Error("a running guest could not reach the gateway")
+	}
+	if err := e.Stop(t.Context(), "guest"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ended; !errors.Is(err, engine.ErrNotRunning) {
+		t.Errorf("the command ended with %v, want ErrNotRunning", err)
+	}
+	if after {
+		t.Error("a stopped guest could still reach the gateway")
 	}
 }

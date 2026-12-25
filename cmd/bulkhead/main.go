@@ -9,6 +9,7 @@ import (
 
 	"github.com/vinhyard/bulkhead/internal/cli"
 	"github.com/vinhyard/bulkhead/internal/engine"
+	"github.com/vinhyard/bulkhead/internal/engine/openshell"
 	"github.com/vinhyard/bulkhead/internal/engine/standin"
 )
 
@@ -20,7 +21,7 @@ var engines = engine.Set{
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := cli.Run(ctx, os.Args[1:], engines, os.Stdout, os.Stderr)
+	code := cli.Run(ctx, os.Args[1:], engines, "OpenShell "+openshell.Version, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }

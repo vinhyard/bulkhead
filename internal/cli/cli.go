@@ -11,7 +11,6 @@ import (
 
 	"github.com/vinhyard/bulkhead/internal/daemon"
 	"github.com/vinhyard/bulkhead/internal/engine"
-	"github.com/vinhyard/bulkhead/internal/engine/openshell"
 )
 
 const usage = `usage: bulkhead <command>
@@ -28,35 +27,38 @@ const (
 	exitUsage  = 2
 )
 
-// Run runs the command in args and returns the program's exit status.
-func Run(ctx context.Context, args []string, engines engine.Set, stdout, stderr io.Writer) int {
+// Run runs the command in args and returns the program's exit status. madeFor
+// names the engine release this build is made for.
+func Run(ctx context.Context, args []string, engines engine.Set, madeFor string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
 		return exitUsage
 	}
 	command, rest := args[0], args[1:]
-	if command != "daemon" && len(rest) > 0 {
-		fmt.Fprintf(stderr, "bulkhead: %s takes no arguments\n\n%s", command, usage)
+	switch command {
+	case "daemon":
+		return runDaemon(ctx, rest, engines, stdout, stderr)
+	case "version", "engines":
+		if len(rest) > 0 {
+			fmt.Fprintf(stderr, "bulkhead: %s takes no arguments\n\n%s", command, usage)
+			return exitUsage
+		}
+	default:
+		fmt.Fprintf(stderr, "bulkhead: unknown command %q\n\n%s", command, usage)
 		return exitUsage
 	}
-	switch command {
-	case "version":
+	if command == "version" {
 		build := "(devel)"
 		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
 			build = info.Main.Version
 		}
-		fmt.Fprintf(stdout, "bulkhead %s\nOpenShell %s (pinned)\n", build, openshell.Version)
+		fmt.Fprintf(stdout, "bulkhead %s\n%s (pinned)\n", build, madeFor)
 		return exitOK
-	case "engines":
-		for _, name := range engines.Names() {
-			fmt.Fprintln(stdout, name)
-		}
-		return exitOK
-	case "daemon":
-		return runDaemon(ctx, rest, engines, stdout, stderr)
 	}
-	fmt.Fprintf(stderr, "bulkhead: unknown command %q\n\n%s", command, usage)
-	return exitUsage
+	for _, name := range engines.Names() {
+		fmt.Fprintln(stdout, name)
+	}
+	return exitOK
 }
 
 func runDaemon(ctx context.Context, args []string, engines engine.Set, stdout, stderr io.Writer) int {

@@ -14,7 +14,8 @@ import (
 )
 
 // Run opens the named engine and the run records in the state folder, then
-// waits until ctx ends. It returns nil for that ordinary end.
+// waits until ctx ends and closes the engine. It returns nil for that ordinary
+// end.
 func Run(ctx context.Context, engines engine.Set, engineName, state string, out io.Writer) error {
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return err
@@ -24,10 +25,11 @@ func Run(ctx context.Context, engines engine.Set, engineName, state string, out 
 		return err
 	}
 	defer records.Close()
-	if _, err := engines.Open(ctx, engineName, engine.Options{StateDir: filepath.Join(state, "engine")}); err != nil {
+	guests, err := engines.Open(ctx, engineName, engine.Options{StateDir: filepath.Join(state, "engine")})
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "bulkhead daemon ready, engine %s\n", engineName)
 	<-ctx.Done()
-	return nil
+	return guests.Close()
 }

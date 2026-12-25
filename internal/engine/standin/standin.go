@@ -10,6 +10,7 @@ package standin
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,8 @@ import (
 const HostName = "host.stand-in.internal"
 
 // Program acts as one program in a guest and returns its exit status. The
-// command's Stdin, Stdout and Stderr are never nil.
+// command's Stdin, Stdout and Stderr are never nil. It must return soon after
+// ctx ends, which is how stopping the guest ends it.
 type Program func(ctx context.Context, guest *Guest, command engine.Command) int
 
 // Guest is what a Program sees of the guest it runs in.
@@ -36,12 +38,16 @@ type Guest struct {
 	// Files is the guest's file system, with "." as its root folder. A path or
 	// link that leaves it fails.
 	Files   *os.Root
-	network func() engine.Network
+	network func() (limits engine.Network, running bool)
 }
 
 // Allowed reports whether the guest's network limits let a request through now.
+// A stopped guest reaches nothing.
 func (g *Guest) Allowed(method, host string, port int) bool {
-	n := g.network()
+	n, running := g.network()
+	if !running {
+		return false
+	}
 	if host == HostName {
 		return n.GatewayPort != 0 && port == n.GatewayPort
 	}
@@ -60,10 +66,60 @@ type Engine struct {
 	guests map[string]*guest
 }
 
+// A guest's folder holds its file system and its state.
+const (
+	filesDir  = "files"
+	stateFile = "state.json"
+)
+
 type guest struct {
-	files   *os.Root
-	running bool
-	network engine.Network
+	dir   string
+	files *os.Root
+	state state
+	boot  *boot // nil while the guest is stopped
+}
+
+// state is what an engine opened again must still know.
+type state struct {
+	Running bool
+	Network engine.Network
+}
+
+// boot is one stretch of a guest running.
+type boot struct {
+	ctx      context.Context
+	halt     context.CancelFunc
+	commands sync.WaitGroup
+}
+
+// set stores s, and starts the guest if s says so. Halting a guest is left to
+// the caller, which must not wait for its commands with Engine.mu held.
+func (g *guest) set(s state) error {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(g.dir, stateFile), data, 0o600); err != nil {
+		return err
+	}
+	g.state = s
+	if s.Running && g.boot == nil {
+		ctx, halt := context.WithCancel(context.Background())
+		g.boot = &boot{ctx: ctx, halt: halt}
+	}
+	return nil
+}
+
+// halt ends the guest's commands, and returns a function that waits for them.
+// Commands ask the engine for their limits, so call that one without Engine.mu.
+func (g *guest) halt() (wait func()) {
+	b := g.boot
+	if b == nil {
+		return func() {}
+	}
+	g.boot = nil
+	b.halt()
+	return b.commands.Wait
 }
 
 // Open opens a stand-in whose guests have no programs.
@@ -77,19 +133,43 @@ func New(options engine.Options, programs map[string]Program) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{dir: options.StateDir, programs: programs, guests: map[string]*guest{}}
-	// Folders already here are guests a killed daemon left behind.
+	// Folders already here are the guests of an engine that was closed or killed.
 	left, err := os.ReadDir(options.StateDir)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range left {
-		files, err := os.OpenRoot(filepath.Join(options.StateDir, entry.Name()))
+		g, err := reopen(filepath.Join(options.StateDir, entry.Name()))
 		if err != nil {
 			return nil, err
 		}
-		e.guests[entry.Name()] = &guest{files: files}
+		e.guests[entry.Name()] = g
 	}
 	return e, nil
+}
+
+func reopen(dir string) (*guest, error) {
+	data, err := os.ReadFile(filepath.Join(dir, stateFile))
+	if err != nil {
+		return nil, err
+	}
+	var s state
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
+	}
+	return openGuest(dir, s)
+}
+
+func openGuest(dir string, s state) (*guest, error) {
+	files, err := os.OpenRoot(filepath.Join(dir, filesDir))
+	if err != nil {
+		return nil, err
+	}
+	g := &guest{dir: dir, files: files}
+	if err := g.set(s); err != nil {
+		return nil, errors.Join(err, files.Close())
+	}
+	return g, nil
 }
 
 // HostName implements engine.Engine.
@@ -109,14 +189,14 @@ func (e *Engine) Create(ctx context.Context, spec engine.Spec) error {
 		return err
 	}
 	dir := filepath.Join(e.dir, spec.Name)
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Join(dir, filesDir), 0o700); err != nil {
+		return errors.Join(err, os.RemoveAll(dir))
 	}
-	files, err := os.OpenRoot(dir)
+	g, err := openGuest(dir, state{Running: true, Network: clone(spec.Network)})
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
-	e.guests[spec.Name] = &guest{files: files, running: true, network: clone(spec.Network)}
+	e.guests[spec.Name] = g
 	return nil
 }
 
@@ -125,14 +205,13 @@ func (e *Engine) Start(ctx context.Context, name string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	g, err := e.find(name)
-	if err != nil || g.running {
+	if err != nil || g.boot != nil {
 		return err
 	}
 	if err := e.free(); err != nil {
 		return err
 	}
-	g.running = true
-	return nil
+	return g.set(state{Running: true, Network: g.state.Network})
 }
 
 // Exec implements engine.Engine.
@@ -140,8 +219,7 @@ func (e *Engine) Exec(ctx context.Context, name string, command engine.Command) 
 	if len(command.Args) == 0 {
 		return 0, fmt.Errorf("%w: no command", engine.ErrInvalid)
 	}
-	g, err := e.findRunning(name)
-	if err != nil {
+	if _, err := e.findRunning(name); err != nil {
 		return 0, err
 	}
 	input, err := command.Input()
@@ -160,12 +238,35 @@ func (e *Engine) Exec(ctx context.Context, name string, command engine.Command) 
 	if command.Stderr == nil {
 		command.Stderr = io.Discard
 	}
-	status := program(ctx, &Guest{Files: g.files, network: func() engine.Network {
+	g, b, err := e.enter(name)
+	if err != nil {
+		return 0, err
+	}
+	defer b.commands.Done()
+	running, end := context.WithCancel(ctx)
+	defer end()
+	defer context.AfterFunc(b.ctx, end)()
+	status := program(running, &Guest{Files: g.files, network: func() (engine.Network, bool) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		return g.network
+		return g.state.Network, g.boot == b
 	}}, command)
+	if b.ctx.Err() != nil {
+		return 0, fmt.Errorf("%s was stopped during a command: %w", name, engine.ErrNotRunning)
+	}
 	return status, ctx.Err()
+}
+
+// enter counts one more command in a running guest, until commands.Done.
+func (e *Engine) enter(name string) (*guest, *boot, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	g, err := e.running(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	g.boot.commands.Add(1)
+	return g, g.boot, nil
 }
 
 // CopyIn implements engine.Engine.
@@ -270,24 +371,52 @@ func (e *Engine) CopyOut(ctx context.Context, name, guestPath string, w io.Write
 // Stop implements engine.Engine.
 func (e *Engine) Stop(ctx context.Context, name string) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	g, err := e.find(name)
-	if err == nil {
-		g.running = false
+	if err != nil {
+		e.mu.Unlock()
+		return err
 	}
+	wait := g.halt()
+	err = g.set(state{Network: g.state.Network})
+	e.mu.Unlock()
+	wait()
 	return err
 }
 
 // Delete implements engine.Engine.
 func (e *Engine) Delete(ctx context.Context, name string) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	g := e.guests[name]
 	if g == nil {
+		e.mu.Unlock()
 		return nil
 	}
 	delete(e.guests, name)
-	return errors.Join(g.files.Close(), os.RemoveAll(filepath.Join(e.dir, name)))
+	wait := g.halt()
+	e.mu.Unlock()
+	wait()
+	return errors.Join(g.files.Close(), os.RemoveAll(g.dir))
+}
+
+// Close implements engine.Engine.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	guests := e.guests
+	e.guests = map[string]*guest{}
+	var waits []func()
+	var errs []error
+	for _, g := range guests {
+		waits = append(waits, g.halt())
+		errs = append(errs, g.set(state{Network: g.state.Network}))
+	}
+	e.mu.Unlock()
+	for _, wait := range waits {
+		wait()
+	}
+	for _, g := range guests {
+		errs = append(errs, g.files.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // SetNetwork implements engine.Engine.
@@ -298,10 +427,10 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	g, err := e.find(name)
-	if err == nil {
-		g.network = clone(network)
+	if err != nil {
+		return err
 	}
-	return err
+	return g.set(state{Running: g.state.Running, Network: clone(network)})
 }
 
 // find must be called with e.mu held.
@@ -315,8 +444,13 @@ func (e *Engine) find(name string) (*guest, error) {
 func (e *Engine) findRunning(name string) (*guest, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.running(name)
+}
+
+// running must be called with e.mu held.
+func (e *Engine) running(name string) (*guest, error) {
 	g, err := e.find(name)
-	if err == nil && !g.running {
+	if err == nil && g.boot == nil {
 		return nil, fmt.Errorf("%s: %w", name, engine.ErrNotRunning)
 	}
 	return g, err
@@ -325,7 +459,7 @@ func (e *Engine) findRunning(name string) (*guest, error) {
 // free fails if a guest is running. It must be called with e.mu held.
 func (e *Engine) free() error {
 	for name, g := range e.guests {
-		if g.running {
+		if g.boot != nil {
 			return fmt.Errorf("%s: %w", name, engine.ErrBusy)
 		}
 	}

@@ -17,7 +17,7 @@ real credential: a stand-in model answers Claude Code.
 | --- | --- |
 | control | with the wall opened, the same probe reaches a website and the Mac's other listeners |
 | 1 no internet | no try gets anything back, in two sealed runs |
-| 2 only the model port | the guest reaches the model port, and no other port on the Mac |
+| 2 only the model port | the guest reaches the model port, and no other port on the Mac, by any of its names |
 | 3 Claude Code streams | a reply arrives in pieces, with the credential the guest was given |
 | 4 first request within 10 s | the middle one of five new guests makes it |
 | 5 building for ten minutes | one guest builds Python over and over and swap grows less than 1 GB |

@@ -13,19 +13,32 @@ import (
 	"github.com/vinhyard/bulkhead/internal/engine/standin"
 )
 
+// watched notes that it was closed.
+type watched struct {
+	engine.Engine
+	closed *bool
+}
+
+func (w watched) Close() error {
+	*w.closed = true
+	return w.Engine.Close()
+}
+
 // Goal: a second engine can be added without changing any caller. The command
 // line and the daemon take whatever engines the program was built with.
 func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 	var opened string
+	closed := false
 	engines := engine.Set{
 		"stand-in": standin.Open,
 		"second": func(ctx context.Context, o engine.Options) (engine.Engine, error) {
 			opened = o.StateDir
-			return standin.Open(ctx, o)
+			e, err := standin.Open(ctx, o)
+			return watched{e, &closed}, err
 		},
 	}
 	var out bytes.Buffer
-	if code := Run(t.Context(), []string{"engines"}, engines, &out, io.Discard); code != 0 || out.String() != "second\nstand-in\n" {
+	if code := Run(t.Context(), []string{"engines"}, engines, "", &out, io.Discard); code != 0 || out.String() != "second\nstand-in\n" {
 		t.Errorf("engines: status %d, printed %q", code, out.String())
 	}
 
@@ -36,7 +49,7 @@ func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 	printed, write := io.Pipe()
 	ended := make(chan int, 1)
 	go func() {
-		code := Run(ctx, []string{"daemon", "-engine", "second", "-state", state}, engines, write, io.Discard)
+		code := Run(ctx, []string{"daemon", "-engine", "second", "-state", state}, engines, "", write, io.Discard)
 		write.Close()
 		ended <- code
 	}()
@@ -57,6 +70,9 @@ func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 	if want := filepath.Join(state, "engine"); opened != want {
 		t.Errorf("second engine opened on %q, want %q", opened, want)
 	}
+	if !closed {
+		t.Error("the daemon ended without closing its engine, which may own programs of its own")
+	}
 }
 
 // Goal: one program holds the command line. A mistake must fail, so a script
@@ -70,11 +86,13 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 	}{
 		{nil, 2, "usage:"},
 		{[]string{"lnad"}, 2, `unknown command "lnad"`},
+		{[]string{"run", "x"}, 2, `unknown command "run"`},
+		{[]string{"engines", "x"}, 2, "engines takes no arguments"},
 		{[]string{"daemon", "-engine", "stand-in"}, 2, "needs -engine and -state"},
 		{[]string{"daemon", "-engine", "opneshell", "-state", t.TempDir()}, 1, `no engine named "opneshell"; this build has: stand-in`},
 	} {
 		var said bytes.Buffer
-		if code := Run(t.Context(), c.args, engines, io.Discard, &said); code != c.code || !strings.Contains(said.String(), c.says) {
+		if code := Run(t.Context(), c.args, engines, "", io.Discard, &said); code != c.code || !strings.Contains(said.String(), c.says) {
 			t.Errorf("%q: status %d, said %q; want status %d and %q", c.args, code, said.String(), c.code, c.says)
 		}
 	}

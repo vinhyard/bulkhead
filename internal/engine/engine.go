@@ -22,7 +22,8 @@ const (
 	// MaxName is the longest guest name. OpenShell 0.1.12 fails on longer ones.
 	MaxName = 19
 	// MaxStdin is the most a command may read from its input. OpenShell 0.1.12
-	// cuts input there without saying so; CopyIn has no such limit.
+	// refuses more, with the status 1 a failing command also gives; CopyIn has no
+	// such limit.
 	MaxStdin = 4 << 20
 )
 
@@ -43,14 +44,19 @@ var (
 )
 
 // Engine runs guests, at most one at a time. Its methods are safe for
-// concurrent use. An engine opened again on the same Options still knows the
-// guests it had, so a daemon that was killed can delete them.
+// concurrent use.
+//
+// An engine opened again on the same Options still knows its guests, their files
+// and their network limits. After Close they are all stopped. After a daemon
+// that was killed, a guest may still be running, and the engine says so: it
+// counts as the one running guest until it is stopped or deleted.
 //
 // An engine enforces a guest's network limits from outside the guest, and
 // blocks what they do not allow. An engine that can only log a broken limit is
 // not an Engine.
 type Engine interface {
-	// HostName is the name a guest uses to reach the Mac.
+	// HostName is the name a guest uses to reach the Mac. The engine may answer
+	// to others too; Network.Validate refuses those.
 	HostName() string
 
 	// Create makes a guest and starts it, with its network limits already in
@@ -74,17 +80,23 @@ type Engine interface {
 	// the bytes already written must be thrown away.
 	CopyOut(ctx context.Context, name, guestPath string, w io.Writer, limit int64) error
 
-	// Stop shuts a guest down and keeps its files. Stopping a stopped guest does
+	// Stop shuts a guest down and keeps its files. A command still running in it
+	// ends, and its Exec fails with ErrNotRunning. Stopping a stopped guest does
 	// nothing.
 	Stop(ctx context.Context, name string) error
 
-	// Delete removes a guest and its files, running or not. Deleting a guest
-	// that does not exist does nothing, so cleaning up after a crash can repeat.
+	// Delete removes a guest and its files, running or not. A command still
+	// running ends as in Stop. Deleting a guest that does not exist does nothing,
+	// so cleaning up after a crash can repeat.
 	Delete(ctx context.Context, name string) error
 
 	// SetNetwork replaces a guest's network limits. They hold when it returns,
 	// and stay through Stop and Start.
 	SetNetwork(ctx context.Context, name string, network Network) error
+
+	// Close stops every running guest, as Stop does, and ends every program the
+	// engine started on the Mac. The engine cannot be used afterwards.
+	Close() error
 }
 
 // Spec describes a guest.
@@ -174,8 +186,13 @@ const (
 // The last label must hold a letter, which leaves out IPv4 addresses.
 var validHost = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?$`)
 
+var privateName = regexp.MustCompile(`\.(internal|local|localhost)$`)
+
 // Validate reports the first thing in n that no engine accepts. hostName is the
-// engine's HostName; allowing it would open other ports on the Mac.
+// engine's HostName; allowing it would open other ports on the Mac. So would
+// other names: OpenShell 0.1.12 also takes host.docker.internal and
+// host.containers.internal for the Mac, and a Mac answers to its own .local name.
+// All of .internal and .local are private names, so no public site is lost.
 func (n Network) Validate(hostName string) error {
 	if n.GatewayPort < 0 || n.GatewayPort > 65535 {
 		return fmt.Errorf("%w: gateway port %d", ErrInvalid, n.GatewayPort)
@@ -184,8 +201,8 @@ func (n Network) Validate(hostName string) error {
 		switch {
 		case !validHost.MatchString(e.Host):
 			return fmt.Errorf("%w: host %q: use a full lowercase name, not an address or a pattern", ErrInvalid, e.Host)
-		case e.Host == hostName || strings.HasSuffix(e.Host, ".localhost"):
-			return fmt.Errorf("%w: host %q is the Mac itself", ErrInvalid, e.Host)
+		case e.Host == hostName || privateName.MatchString(e.Host):
+			return fmt.Errorf("%w: host %q is or may be the Mac itself", ErrInvalid, e.Host)
 		case e.Port < 1 || e.Port > 65535:
 			return fmt.Errorf("%w: port %d for %s", ErrInvalid, e.Port, e.Host)
 		case e.Access != ReadOnly && e.Access != Full:

@@ -14,11 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
 )
 
-// Subject is an engine to check. Its guests need the programs cat and false.
+// Subject is an engine to check. Its guests need the programs cat, false
+// and tail.
 type Subject struct {
 	Open    engine.Factory
 	Options engine.Options
@@ -49,12 +52,15 @@ func Check(ctx context.Context, s Subject, macDir string) error {
 	c.stopAndStart()
 	c.network()
 
+	c.want("close", e.Close(), nil)
 	reopened, err := s.Open(ctx, s.Options)
 	if err != nil {
 		c.fail("open again: %v", err)
 	} else {
 		c.engine = reopened
+		c.reopened()
 		c.deletes()
+		c.want("close the engine opened again", reopened.Close(), nil)
 	}
 	return errors.Join(c.broken...)
 }
@@ -104,7 +110,14 @@ func (c *checker) commands() {
 	if status, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"false"}}); status != 1 || err != nil {
 		c.fail("a failing command: got status %d, error %v, want status 1 and no error", status, err)
 	}
-	big := bytes.NewReader(make([]byte, 4<<20+1))
+	// Text that never repeats at a power of two, so a lost block shows.
+	most := bytes.Repeat([]byte("bulkhead\n"), 4<<20/9+1)[:4<<20]
+	out.Reset()
+	status, err = c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}, Stdin: bytes.NewReader(most), Stdout: &out})
+	if status != 0 || err != nil || !bytes.Equal(out.Bytes(), most) {
+		c.fail("cat exactly 4 MiB: got %d bytes back, status %d, error %v", out.Len(), status, err)
+	}
+	big := bytes.NewReader(append(most, '\n'))
 	_, err = c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}, Stdin: big})
 	c.want("4 MiB and one byte of input", err, engine.ErrTooLarge)
 }
@@ -146,7 +159,7 @@ func (c *checker) kept(when string) {
 }
 
 func (c *checker) stopAndStart() {
-	c.want("stop", c.engine.Stop(c.ctx, c.spec.Name), nil)
+	c.endsCommand("stop", c.engine.Stop)
 	c.want("stop again", c.engine.Stop(c.ctx, c.spec.Name), nil)
 	_, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
 	c.want("run a command in a stopped guest", err, engine.ErrNotRunning)
@@ -159,6 +172,53 @@ func (c *checker) stopAndStart() {
 	c.kept("after stop and start")
 }
 
+// firstWrite is a writer that says when something was first written to it.
+type firstWrite struct {
+	once sync.Once
+	seen chan struct{}
+}
+
+func (w *firstWrite) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.seen) })
+	return len(p), nil
+}
+
+// endsCommand checks that a command in the middle of its work ends when end
+// stops or deletes the guest. The project must have been copied in.
+func (c *checker) endsCommand(what string, end func(context.Context, string) error) {
+	const patience = 30 * time.Second
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	// tail -f prints the file and then waits for more, so its first output
+	// shows that it runs.
+	out := &firstWrite{seen: make(chan struct{})}
+	ended := make(chan error, 1)
+	go func() {
+		_, err := c.engine.Exec(ctx, c.spec.Name, engine.Command{
+			Args: []string{"tail", "-f", c.folder + "/project/src/main.go"}, Stdout: out})
+		ended <- err
+	}()
+	started := false
+	select {
+	case <-out.seen:
+		started = true
+	case err := <-ended:
+		c.fail("tail -f ended before %s: %v", what, err)
+	case <-time.After(patience):
+		c.fail("tail -f printed nothing in %s", patience)
+	}
+	c.want(what, end(c.ctx, c.spec.Name), nil)
+	if !started {
+		return
+	}
+	select {
+	case err := <-ended:
+		c.want("a command running during "+what, err, engine.ErrNotRunning)
+	case <-time.After(patience):
+		c.fail("a command was still running %s after %s", patience, what)
+	}
+}
+
 func (c *checker) network() {
 	docs := engine.Network{Allow: []engine.Endpoint{{Host: "docs.example.com", Port: 443, Access: engine.ReadOnly}}}
 	c.want("change a running guest's limits", c.engine.SetNetwork(c.ctx, c.spec.Name, docs), nil)
@@ -168,6 +228,8 @@ func (c *checker) network() {
 		{Host: "docs.example.com", Port: 0, Access: engine.Full},
 		{Host: "docs.example.com", Port: 443},
 		{Host: c.engine.HostName(), Port: 22, Access: engine.Full},
+		{Host: "host.docker.internal", Port: 22, Access: engine.Full},
+		{Host: "my-mac.local", Port: 22, Access: engine.Full},
 	} {
 		err := c.engine.SetNetwork(c.ctx, c.spec.Name, engine.Network{Allow: []engine.Endpoint{bad}})
 		c.want(fmt.Sprintf("allow %+v", bad), err, engine.ErrInvalid)
@@ -175,8 +237,18 @@ func (c *checker) network() {
 	c.want("limit a guest that was never made", c.engine.SetNetwork(c.ctx, c.other.Name, docs), engine.ErrNotFound)
 }
 
+// reopened checks what an engine still knows of a guest that ran when it was
+// closed. It cannot see the guest's network limits.
+func (c *checker) reopened() {
+	c.want("create a guest from before the engine was closed", c.engine.Create(c.ctx, c.spec), engine.ErrExists)
+	_, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
+	c.want("run a command in a guest that Close stopped", err, engine.ErrNotRunning)
+	c.want("start a guest that Close stopped", c.engine.Start(c.ctx, c.spec.Name), nil)
+	c.kept("after the engine was closed and opened again")
+}
+
 func (c *checker) deletes() {
-	c.want("delete a guest from before the engine was opened again", c.engine.Delete(c.ctx, c.spec.Name), nil)
+	c.endsCommand("delete", c.engine.Delete)
 	c.want("delete it again", c.engine.Delete(c.ctx, c.spec.Name), nil)
 	c.want("start a deleted guest", c.engine.Start(c.ctx, c.spec.Name), engine.ErrNotFound)
 	c.want("reuse a deleted guest's name", c.engine.Create(c.ctx, c.spec), nil)
