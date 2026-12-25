@@ -5,8 +5,9 @@ agent can reach only what its run allows, and only a patch comes back out. It is
 one Go program: a daemon that owns the runs, and a command line that talks to it.
 
 It is not usable yet. So far the repository holds the engine interface, a
-stand-in engine, the run records, the way in and out for a project, and the
-checks. `bulkhead run` does not exist, so nothing makes a run to review yet.
+stand-in engine, the run records, the way in and out for a project, the model
+gateway and the checks. `bulkhead run` does not exist, so nothing starts a run on
+the gateway or makes one to review yet.
 
 ## What OpenShell does, and what Bulkhead does
 
@@ -78,6 +79,71 @@ Until `land`, nothing of a run is in the project. `land` changes no working copy
 and runs no hook; merging the branch is up to you. **Code you merge runs like any
 other**, and these checks do not judge what it does, so read the review.
 
+## The model gateway
+
+The gateway is the one address a guest can reach: a proxy on the Mac between
+Claude Code and the model. Every engine uses the same one. OpenShell's own request
+filter is not enough, because it never sees credential headers and cannot send
+Bulkhead's refusal.
+
+```sh
+bulkhead daemon -engine NAME -state FOLDER -pay plan   # the credential comes on standard input
+bulkhead verify-log -state FOLDER
+```
+
+**It refuses by default.** Only `POST /v1/messages` passes, for the models in
+`internal/gateway/price.go`, with replies up to 32,000 tokens. The model can itself
+carry data out, so the gateway also refuses tools that run on Anthropic's side, MCP
+servers, images and documents named by address, file IDs, unknown fields that could
+hold an address, and any credential but the registered one. A run's profile can open
+the first four, one by one. Text for the model may hold addresses.
+
+**It knows each run by a secret token**, which it strips. Tokens are kept in memory
+only, so after a restart every old one is refused.
+
+| A guest needs | With a plan login | With an API key |
+| --- | --- | --- |
+| `ANTHROPIC_BASE_URL` | the gateway | the gateway |
+| `ANTHROPIC_CUSTOM_HEADERS` | `x-bulkhead-run: <run token>` | the same |
+| `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | `32000` | `32000` |
+| The credential | `CLAUDE_CODE_OAUTH_TOKEN`: the login token | `ANTHROPIC_API_KEY`: the run token |
+
+An API key stays on the Mac: the gateway puts it in place of the run token. A plan's
+login token has to be in the guest, and dollars are then estimates at list price,
+because no bill confirms them.
+
+**It stops a run** at its dollars, steps or minutes, by default $2, 200 and 60, and
+all runs at $20 a day. Before a request goes out, the gateway sets aside the most it
+can cost; afterwards it charges what the model reported. Requests in parallel count
+together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
+counter for the exact size, which adds one round trip. Near a limit it also shortens
+the reply, to no less than 4,096 tokens. Then it answers 429 with
+`x-should-retry: false`, which ends Claude Code at once. A run's clock stands still
+while the run is stopped, so it can go on later.
+
+A request that fails for another reason, such as no connection to the model, gets a
+502 that Claude Code may retry. A run may have 12 requests open at once.
+
+What the limit does not promise:
+
+- The gateway counts on the part of a conversation it just saw enter the model's
+  cache, for one request at a time. If that cache is lost early, one request can pass
+  a run's limit, in the longest measured job by up to about $1.80. After that the run
+  is priced as if there were no cache. The day's limit can be passed the same way,
+  once by each run. Without counting on the cache, long jobs stopped at about half
+  their limit.
+- A run whose profile opens one of the four can pass its limit, because nobody can
+  know the size of a fetched page beforehand.
+- A reply that is under way is not cut off when the minutes run out.
+
+**It logs every request and reply** under the state folder, with credentials and run
+tokens removed. Each line holds the hash of the line before, so a changed, moved or
+missing line shows. Lines cut from the end show only against a copy of the last hash,
+which `verify-log` prints. The log survives the program being killed, but its last
+lines may not survive a power cut. A request that was open then is charged in full.
+Credentials are also removed from names a guest chose, such as a model's or a
+field's. One that a guest writes in another form, such as base64, is not recognized.
+
 ## Layout
 
 | Folder | Holds |
@@ -91,7 +157,9 @@ other**, and these checks do not judge what it does, so read the review.
 | `internal/engine/openshell` | the pinned version and its checksums; the engine comes later |
 | `internal/ledger` | the run records, in SQLite |
 | `internal/workspace` | the clone that goes in, the patch that comes out, review and land |
-| `internal/gateway`, `policy`, `broker` | what each will do; no code yet |
+| `internal/gateway` | the model gateway: checks, prices, limits and log |
+| `internal/gateway/modeltest` | a stand-in model, for tests and the VM checks |
+| `internal/policy`, `broker` | what each will do; no code yet |
 | `vmcheck` | checks on real VMs, run by hand |
 
 ### Adding an engine

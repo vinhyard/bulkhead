@@ -1,12 +1,14 @@
 # VM checks
 
-These measure the pinned OpenShell on a real Mac, with real VMs. **Run them
-by hand**: hosted Macs cannot start a VM, and `run.py` refuses to start when `CI`
-is set. Unlike the project's tests, they may run on the owner's Mac.
+These measure the pinned OpenShell, and Bulkhead's gateway behind it, on a real Mac
+with real VMs. **Run them by hand**: hosted Macs cannot start a VM, and `run.py`
+refuses to start when `CI` is set. Unlike the project's tests, they may run on the
+owner's Mac.
 
 ```sh
-brew install e2fsprogs   # OpenShell needs its mke2fs
-vmcheck/run.py           # about 14 minutes, 10 of them check 5; longer the first time
+brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead
+vmcheck/run.py                # about 15 minutes, 10 of them check 5; longer the first time
+vmcheck/run.py --only-gate    # check 6 alone, about a minute
 ```
 
 It needs Apple silicon, Python 3.9 or later, 2 GB of memory for the guest and
@@ -21,9 +23,41 @@ real credential: a stand-in model answers Claude Code.
 | 3 Claude Code streams | a reply arrives in pieces, with the credential the guest was given |
 | 4 first request within 10 s | the middle one of five new guests makes it |
 | 5 building for ten minutes | one guest builds Python over and over and swap grows less than 1 GB |
+| 6 the gateway | see below |
 
 Check 5 also reports macOS's memory pressure. It does not judge it, because the
 pressure was high with no guest running too.
+
+Check 6 runs the real gateway in front of a stand-in model. It passes when, with
+requests from inside a guest:
+
+- a Claude Code job runs through it, and its recorded cost is the model's usage at
+  list price;
+- each forbidden request is refused with its own reason and never reaches the model,
+  among them an attacker's key and an ended run's token;
+- a run whose profile opens one of the four refused items gets that one only;
+- dollars, steps and minutes each stop a Claude Code that would never end, after one
+  refused try and with nothing sent on after the stop;
+- a recorded job gets to use three quarters of its limit;
+- the log verifies after the gateway is killed in the middle of two replies, both are
+  charged in full, and one changed byte shows;
+- neither the plan's login token nor a run token is in the gateway's files;
+- 20 runaway runs, some with parallel requests for the largest replies, stay within
+  $2 each and $20 together, by the model's own record;
+- another live run's token does not work as the credential;
+- the API key is in no file, environment or answer in the guest;
+- `bulkhead daemon` serves the gateway and refuses an unknown run token;
+
+and when, with requests from the Mac itself, which skip OpenShell's proxy:
+
+- a run is stopped at once while another run is busy, goes on after a request that
+  could not be counted, and can be resumed after a pause;
+- a client that asks for a long reply and reads none of it is still charged;
+- the gateway adds under 20 ms to a long job's request, compared with one sent
+  straight to the model, and to 95% of all requests, the guest's too, by its own logs.
+
+No request goes to Anthropic, so check 6 does not show that Anthropic accepts what
+the gateway forwards.
 
 `run.py` prints one line for each check and ends with status 0 if all passed, 1 if
 one failed and 2 if it could not start. Every single try is in
