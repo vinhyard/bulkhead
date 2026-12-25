@@ -40,6 +40,8 @@ func openSecond() engine.Factory {
 
 func (*second) HostName() string { return "mac.second.internal" }
 
+func (*second) HasInterface() bool { return true }
+
 func (s *second) busy() bool {
 	for _, g := range s.guests {
 		if g.off != nil {

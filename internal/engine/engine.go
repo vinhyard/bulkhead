@@ -58,10 +58,20 @@ var (
 // An engine also refuses an allowed host whenever its name resolves to the Mac
 // or to any other private address. Validate cannot: it sees names, and any name
 // can be made to point at the Mac.
+//
+// Nothing of the owner is in a guest but what CopyIn and Exec bring: an engine
+// mounts no folder of the Mac, passes on no SSH agent and makes no account for
+// the owner. Apple's container machine mode does all of these, so no engine may
+// use it.
 type Engine interface {
 	// HostName is the name a guest uses to reach the Mac. The engine may answer
 	// to others too; Network.Validate refuses those.
 	HostName() string
+
+	// HasInterface reports whether guests get a network interface of their own.
+	// If the Mac then forwards traffic between its networks, a guest can get
+	// around its limits, so the caller ends every guest when forwarding is on.
+	HasInterface() bool
 
 	// Create makes a guest and starts it, with its network limits already in
 	// force. If it fails, no guest is left.
@@ -224,7 +234,7 @@ type Options struct {
 }
 
 // Factory opens an engine. It fails if the engine cannot run here, or cannot
-// enforce network limits.
+// enforce network limits. Two engines must not be open on the same Options.
 type Factory func(ctx context.Context, options Options) (Engine, error)
 
 // Set is the engines a program has, by name.

@@ -210,6 +210,9 @@ func openGuest(dir string, s state) (*guest, error) {
 // HostName implements engine.Engine.
 func (e *Engine) HostName() string { return HostName }
 
+// HasInterface implements engine.Engine. These guests have no network at all.
+func (e *Engine) HasInterface() bool { return false }
+
 // Create implements engine.Engine.
 func (e *Engine) Create(ctx context.Context, spec engine.Spec) error {
 	if err := spec.Validate(HostName); err != nil {
