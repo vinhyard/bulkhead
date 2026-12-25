@@ -84,7 +84,7 @@ func (g git) runAt(ctx context.Context, when time.Time, stdin io.Reader, args ..
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(printable(said.Bytes())))
+		return nil, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(Printable(said.Bytes())))
 	}
 	return out.Bytes(), nil
 }

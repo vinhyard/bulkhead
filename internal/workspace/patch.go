@@ -36,7 +36,7 @@ func takeOut(ctx context.Context, e engine.Engine, guest, folder, commit string)
 			return nil, err
 		}
 		if status != 0 {
-			return nil, fmt.Errorf("the guest could not make a patch: git ended with status %d: %s", status, printable(said.Bytes()))
+			return nil, fmt.Errorf("the guest could not make a patch: git ended with status %d: %s", status, Printable(said.Bytes()))
 		}
 	}
 	var patch bytes.Buffer
@@ -134,6 +134,16 @@ func (c *checked) apply(ctx context.Context, patch []byte) error {
 	return c.store(ctx, after)
 }
 
+// carries reports whether a secret is in the patch or in a file it makes. The
+// patch itself holds large and binary files only in a packed form.
+func (c *checked) carries(patch []byte, secrets []string) bool {
+	return slices.ContainsFunc(secrets, func(secret string) bool {
+		return bytes.Contains(patch, []byte(secret)) || slices.ContainsFunc(c.changes, func(change change) bool {
+			return bytes.Contains(change.content, []byte(secret)) || strings.Contains(change.path, secret)
+		})
+	})
+}
+
 // store gives the finished files to Git, in a scratch folder that can read the
 // project's objects and writes only its own. after is what the files must be.
 func (c *checked) store(ctx context.Context, after tree) error {
@@ -225,12 +235,12 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 			what += ", can be run"
 		}
 		if change.new.mode == linkMode && change.content != nil {
-			what += ", leads to " + printable(change.content)
+			what += ", leads to " + Printable(change.content)
 		}
 		if change.hides() {
 			what += ", binary, content not shown"
 		}
-		name := printable([]byte(change.path))
+		name := Printable([]byte(change.path))
 		if kind := change.kind(); kind != "" {
 			fmt.Fprintf(&first, "  %-12s  %s (%s)\n", kind, name, what)
 		} else {
@@ -278,7 +288,7 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "\n%s", printable(diff)); err != nil {
+		if _, err := fmt.Fprintf(w, "\n%s", Printable(diff)); err != nil {
 			return err
 		}
 	}
@@ -289,10 +299,10 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 // that can run by itself.
 func (c change) hides() bool { return c.hidden && c.kind() == "" }
 
-// printable makes text safe to show in a terminal. Control characters could
+// Printable makes text safe to show in a terminal. Control characters could
 // redraw what the owner reads, invisible ones reorder it, and some spaces look
 // like the ordinary one but do not work like it.
-func printable(text []byte) string {
+func Printable(text []byte) string {
 	var out strings.Builder
 	for len(text) > 0 {
 		r, size := utf8.DecodeRune(text)

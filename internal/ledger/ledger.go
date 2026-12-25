@@ -76,6 +76,28 @@ func (l *Ledger) Get(ctx context.Context, id string) (Run, error) {
 	return get(ctx, l.db, id)
 }
 
+// All returns every run, in no order.
+func (l *Ledger) All(ctx context.Context) ([]Run, error) {
+	rows, err := l.db.QueryContext(ctx, `SELECT record FROM runs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []Run
+	for rows.Next() {
+		var record string
+		var r Run
+		if err := rows.Scan(&record); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(record), &r); err != nil {
+			return nil, fmt.Errorf("run records: %w", err)
+		}
+		all = append(all, r)
+	}
+	return all, rows.Err()
+}
+
 // Update changes one run in one step: no other update of it can fall between
 // the record change sees and the one it leaves. If change fails, or leaves a
 // record that breaks a rule, nothing is stored.

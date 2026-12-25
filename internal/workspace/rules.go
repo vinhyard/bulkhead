@@ -326,6 +326,7 @@ var (
 	scriptDirs  = []string{"scripts", "script", "bin"}
 	scriptEnds  = []string{".sh", ".bash", ".zsh", ".fish", ".command", ".ps1", ".bat", ".cmd", ".applescript"}
 	buildFiles  = []string{"makefile", "gnumakefile", "justfile", "taskfile.yml", "rakefile", "gemfile", "dockerfile", "containerfile", "package.json", ".npmrc", "setup.py", "pyproject.toml", "conftest.py", "tox.ini", "noxfile.py", "build.rs", "build.gradle", "build.gradle.kts", "cmakelists.txt", "binding.gyp", "podfile", "fastfile"}
+	buildDirs   = []string{".bulkhead"} // names the programs the next guest gets
 	buildEnds   = []string{".mk", ".dockerfile", ".gemspec", ".podspec"}
 )
 
@@ -344,7 +345,7 @@ func (c change) kind() string {
 		return "CI"
 	case c.old.mode == executableMode || c.new.mode == executableMode || in(scriptDirs) || ends(scriptEnds) || strings.HasPrefix(string(c.content), "#!"):
 		return "script"
-	case slices.Contains(buildFiles, name) || ends(buildEnds):
+	case slices.Contains(buildFiles, name) || ends(buildEnds) || in(buildDirs):
 		return "build"
 	case name == ".gitattributes" || name == ".gitignore":
 		return "Git settings"

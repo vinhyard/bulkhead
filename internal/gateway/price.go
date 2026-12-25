@@ -28,6 +28,15 @@ var models = map[string]model{
 	},
 }
 
+// DefaultModel is the model of a run that names none.
+const DefaultModel = "claude-opus-5-6"
+
+// Offers reports whether a run may use the named model.
+func Offers(name string) bool {
+	_, ok := models[name]
+	return ok
+}
+
 func (m model) at(prompt int64) rates {
 	if m.longFrom > 0 && prompt > m.longFrom {
 		return m.long
