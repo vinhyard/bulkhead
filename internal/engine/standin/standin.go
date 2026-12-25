@@ -98,16 +98,7 @@ type boot struct {
 // set stores s, and starts the guest if s says so. Halting a guest is left to
 // the caller, which must not wait for its commands with Engine.mu held.
 func (g *guest) set(s state) error {
-	data, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	// Renamed into place, so a killed daemon never leaves half a state.
-	path := filepath.Join(g.dir, stateFile)
-	if err := os.WriteFile(path+".new", data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(path+".new", path); err != nil {
+	if err := save(g.dir, s); err != nil {
 		return err
 	}
 	g.state = s
@@ -116,6 +107,19 @@ func (g *guest) set(s state) error {
 		g.boot = &boot{ctx: ctx, halt: halt}
 	}
 	return nil
+}
+
+func save(dir string, s state) error {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	// Renamed into place, so a killed daemon never leaves half a state.
+	path := filepath.Join(dir, stateFile)
+	if err := os.WriteFile(path+".new", data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
 }
 
 // halt ends the guest's commands, and returns a function that waits for them.
@@ -175,20 +179,20 @@ func reopen(dir string) (*guest, error) {
 	return openGuest(dir, s)
 }
 
-// makeGuest fills the folder dir+half and renames it to dir.
+// makeGuest fills the folder dir+half and renames it to dir. It opens the guest
+// only then, because an os.Root keeps the name it was opened by and programs use
+// that name.
 func makeGuest(dir string, s state) (*guest, error) {
 	if err := os.Mkdir(filepath.Join(dir+half, filesDir), 0o700); err != nil {
 		return nil, err
 	}
-	g, err := openGuest(dir+half, s)
-	if err != nil {
+	if err := save(dir+half, s); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(dir+half, dir); err != nil {
-		return nil, errors.Join(err, g.files.Close())
+		return nil, err
 	}
-	g.dir = dir
-	return g, nil
+	return openGuest(dir, s)
 }
 
 func openGuest(dir string, s state) (*guest, error) {
@@ -230,7 +234,7 @@ func (e *Engine) Create(ctx context.Context, spec engine.Spec) error {
 	}
 	g, err := makeGuest(dir, state{Running: true, Network: clone(spec.Network)})
 	if err != nil {
-		return errors.Join(err, os.RemoveAll(dir+half))
+		return errors.Join(err, os.RemoveAll(dir+half), os.RemoveAll(dir))
 	}
 	e.guests[spec.Name] = g
 	return nil

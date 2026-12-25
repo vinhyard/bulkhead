@@ -21,6 +21,8 @@ if [ "$(uname)" = Darwin ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; th
 	echo "== tests NOT run: this is a person's Mac (see AGENTS.md)"
 else
 	go test -race -v ./...
+	# The race detector leaves out the test of the time the gateway adds.
+	go test -v ./internal/gateway
 fi
 
 echo "== the built program"
