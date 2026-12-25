@@ -28,8 +28,8 @@ real credential: a stand-in model answers Claude Code.
 Check 5 also reports macOS's memory pressure. It does not judge it, because the
 pressure was high with no guest running too.
 
-Check 6 runs the real gateway in front of a stand-in model, and passes when, from
-inside a guest:
+Check 6 runs the real gateway in front of a stand-in model. It passes when, with
+requests from inside a guest:
 
 - a Claude Code job runs through it, and its recorded cost is the model's usage at
   list price;
@@ -39,9 +39,6 @@ inside a guest:
 - dollars, steps and minutes each stop a Claude Code that would never end, after one
   refused try and with nothing sent on after the stop;
 - a recorded job gets to use three quarters of its limit;
-- a run is stopped at once while another run is busy, goes on after a request that
-  could not be counted, and can be resumed after a pause;
-- a guest that asks for a long reply and reads none of it is still charged;
 - the log verifies after the gateway is killed in the middle of two replies, both are
   charged in full, and one changed byte shows;
 - neither the plan's login token nor a run token is in the gateway's files;
@@ -49,9 +46,15 @@ inside a guest:
   $2 each and $20 together, by the model's own record;
 - another live run's token does not work as the credential;
 - the API key is in no file, environment or answer in the guest;
-- the gateway adds under 20 ms to 95% of all requests, by its own logs, and to a long
-  job's request compared with one sent straight to the model;
-- `bulkhead daemon` serves the gateway and refuses an unknown run token.
+- `bulkhead daemon` serves the gateway and refuses an unknown run token;
+
+and when, with requests from the Mac itself, which skip OpenShell's proxy:
+
+- a run is stopped at once while another run is busy, goes on after a request that
+  could not be counted, and can be resumed after a pause;
+- a client that asks for a long reply and reads none of it is still charged;
+- the gateway adds under 20 ms to a long job's request, compared with one sent
+  straight to the model, and to 95% of all requests, the guest's too, by its own logs.
 
 No request goes to Anthropic, so check 6 does not show that Anthropic accepts what
 the gateway forwards.

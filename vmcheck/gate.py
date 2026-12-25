@@ -1,4 +1,5 @@
-"""Check 6: Bulkhead's own gateway, between a real guest and a stand-in model."""
+"""Check 6: Bulkhead's own gateway in front of a stand-in model. Most requests come
+from a real guest; stall, goes_on and timed send theirs from the Mac."""
 import json
 import math
 import os
@@ -234,7 +235,7 @@ class Check:
         spent = g.record("stall")["spent"]
         s.close()
         self.result(spent["steps"] == 1 and 0 < spent["cost_micro_usd"] < 100_000,
-                    "a guest that stops reading is still charged", "$%.4f, by the reply's own usage and not the most it could cost" % (
+                    "a client that stops reading is still charged", "$%.4f, by the reply's own usage and not the most it could cost" % (
                         spent["cost_micro_usd"] / DOLLAR))
 
     def goes_on(self, g, bearer):

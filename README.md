@@ -115,10 +115,11 @@ because no bill confirms them.
 **It stops a run** at its dollars, steps or minutes, by default $2, 200 and 60, and
 all runs at $20 a day. Before a request goes out, the gateway sets aside the most it
 can cost; afterwards it charges what the model reported. Requests in parallel count
-together. Near a limit it asks Anthropic's free token counter for the exact size,
-which adds one round trip, and shortens the reply to no less than 4,096 tokens. Then
-it answers 429 with `x-should-retry: false`, which ends Claude Code at once. A run's
-clock stands still while the run is stopped, so it can go on later.
+together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
+counter for the exact size, which adds one round trip. Near a limit it also shortens
+the reply, to no less than 4,096 tokens. Then it answers 429 with
+`x-should-retry: false`, which ends Claude Code at once. A run's clock stands still
+while the run is stopped, so it can go on later.
 
 A request that fails for another reason, such as no connection to the model, gets a
 502 that Claude Code may retry. A run may have 12 requests open at once.

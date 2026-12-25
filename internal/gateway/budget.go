@@ -110,7 +110,8 @@ type hold struct {
 // take sets aside the highest price a request can come to. When it would fit if
 // others gave back what they hold, it waits for them, because they rarely use
 // all of it. ask gets the request's exact size and is only called when the quick
-// estimate can never fit. When that cannot either, the run is stopped at once.
+// estimate can never fit, or when there is none because the request holds a PDF.
+// When the exact size cannot fit either, the run is stopped at once.
 func (b *budget) take(ctx context.Context, r *run, c *call, ask func(context.Context) (int64, error)) (hold, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
