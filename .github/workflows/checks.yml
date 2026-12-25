@@ -13,10 +13,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  linux:
-    name: Linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  check:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Hosted Macs cannot start a VM, so the VM checks in vmcheck/ never run here.
+        include:
+          - name: Linux
+            runner: ubuntu-24.04
+          - name: Mac
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    # Go ends a hung test package after ten minutes and prints where it hung.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
