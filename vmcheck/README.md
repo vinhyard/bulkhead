@@ -1,12 +1,14 @@
 # VM checks
 
-These measure the pinned OpenShell on a real Mac, with real VMs. **Run them
-by hand**: hosted Macs cannot start a VM, and `run.py` refuses to start when `CI`
-is set. Unlike the project's tests, they may run on the owner's Mac.
+These measure the pinned OpenShell, and Bulkhead's gateway behind it, on a real Mac
+with real VMs. **Run them by hand**: hosted Macs cannot start a VM, and `run.py`
+refuses to start when `CI` is set. Unlike the project's tests, they may run on the
+owner's Mac.
 
 ```sh
-brew install e2fsprogs   # OpenShell needs its mke2fs
-vmcheck/run.py           # about 14 minutes, 10 of them check 5; longer the first time
+brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead
+vmcheck/run.py                # about 15 minutes, 10 of them check 5; longer the first time
+vmcheck/run.py --only-gate    # check 6 alone, about a minute
 ```
 
 It needs Apple silicon, Python 3.9 or later, 2 GB of memory for the guest and
@@ -21,9 +23,28 @@ real credential: a stand-in model answers Claude Code.
 | 3 Claude Code streams | a reply arrives in pieces, with the credential the guest was given |
 | 4 first request within 10 s | the middle one of five new guests makes it |
 | 5 building for ten minutes | one guest builds Python over and over and swap grows less than 1 GB |
+| 6 the gateway | see below |
 
 Check 5 also reports macOS's memory pressure. It does not judge it, because the
 pressure was high with no guest running too.
+
+Check 6 runs the real gateway in front of a stand-in model, and passes when, from
+inside a guest:
+
+- a Claude Code job runs through it, and its cost lands in the run's record;
+- each forbidden request is refused and never reaches the model, among them an
+  attacker's key and an ended run's token;
+- dollars, steps and minutes each stop a run, and Claude Code gives up at once;
+- 20 runaway runs, some with parallel requests for the largest replies, stay within
+  $2 each and $20 together;
+- a recorded job gets to use three quarters of its limit;
+- no request of a recorded job or a Claude Code job waits 20 ms for the gateway;
+- the log verifies after the gateway is killed in the middle of a reply;
+- the API key is in no file, environment or answer in the guest;
+- `bulkhead daemon` serves the gateway and refuses an unknown run token.
+
+No request goes to Anthropic, so check 6 does not show that Anthropic accepts what
+the gateway forwards.
 
 `run.py` prints one line for each check and ends with status 0 if all passed, 1 if
 one failed and 2 if it could not start. Every single try is in

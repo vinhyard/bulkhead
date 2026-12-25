@@ -26,7 +26,7 @@ it says what OpenShell does and what Bulkhead does.
 ## Code
 
 - Use the standard library and the SQLite driver. Anything else needs a reason in
-  the pull request. The gateway will hold credentials, so fewer packages is safer.
+  the pull request. The gateway holds credentials, so fewer packages is safer.
 - Do not build what OpenShell supplies: the VM, the web allowlist, opening TLS
   and the connection log.
 - Only `cmd/bulkhead/main.go` names an engine. Everything else takes the

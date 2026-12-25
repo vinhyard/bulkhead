@@ -1,0 +1,15 @@
+[
+  {"sent": 123567, "input": 2, "write": 33785, "read": 13607, "output": 147},
+  {"sent": 139149, "input": 2, "write": 7580, "read": 47392, "output": 447},
+  {"sent": 188462, "input": 2, "write": 22857, "read": 54972, "output": 710},
+  {"sent": 208959, "input": 2, "write": 9901, "read": 77829, "output": 414},
+  {"sent": 280272, "input": 2, "write": 30897, "read": 87730, "output": 1164},
+  {"sent": 352179, "input": 2, "write": 30618, "read": 118627, "output": 997},
+  {"sent": 385988, "input": 2, "write": 13802, "read": 149245, "output": 565},
+  {"sent": 421739, "input": 2, "write": 15150, "read": 163047, "output": 867},
+  {"sent": 451714, "input": 2, "write": 12124, "read": 178197, "output": 3180},
+  {"sent": 478997, "input": 2, "write": 9774, "read": 190321, "output": 4225},
+  {"sent": 497368, "input": 2, "write": 7286, "read": 200095, "output": 5169},
+  {"sent": 519792, "input": 2, "write": 9316, "read": 207381, "output": 1059},
+  {"sent": 548461, "input": 2, "write": 12046, "read": 216697, "output": 1337}
+]

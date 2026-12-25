@@ -19,9 +19,10 @@ import tarfile
 import tempfile
 import time
 
+import gate
 import image
 from mac import Mac
-from policy import EVERYWHERE, GUEST_HOST, LOOPBACK, MODEL, OPENED, SEALED
+from policy import EVERYWHERE, GATE, GUEST_HOST, LOOPBACK, MODEL, OPENED, SEALED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIN = os.path.join(HERE, "..", "internal", "engine", "openshell")
@@ -126,9 +127,9 @@ class OpenShell:
             f.write(text)
         return path
 
-    def create(self, name, guest_image):
+    def create(self, name, guest_image, policy=SEALED):
         self.run("openshell", "sandbox", "create", "--name", name, "--from", guest_image, "--policy",
-                 self.policy(SEALED), "--no-auto-providers", "--detach", "--", "sleep", "infinity")
+                 self.policy(policy), "--no-auto-providers", "--detach", "--", "sleep", "infinity")
 
     def set_policy(self, name, text):
         self.run("openshell", "policy", "set", name, "--policy", self.policy(text), "--wait")
@@ -195,9 +196,13 @@ def mac_address():
         return s.getsockname()[0]
 
 
+def sign_in(credential):
+    return json.dumps({"CLAUDE_CODE_OAUTH_TOKEN": credential}) + "\n"
+
+
 def claude_job(shell, guest, prompt, timeout):
     credential = "made-up-" + secrets.token_hex(8)
-    out = shell.exec(guest, "python3", "/opt/vmcheck/guest_claude.py", URL, input=credential + "\n" + prompt,
+    out = shell.exec(guest, "python3", "/opt/vmcheck/guest_claude.py", URL, input=sign_in(credential) + prompt,
                      timeout=timeout)
     return credential, json.loads(out.splitlines()[-1])
 
@@ -287,7 +292,7 @@ class Checks:
                  "python3", "/opt/vmcheck/guest_claude.py", URL], env=self.shell.env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             credential = "made-up-" + secrets.token_hex(8)
-            job.stdin.write(credential + "\n" + prompt)
+            job.stdin.write(sign_in(credential) + prompt)
             job.stdin.close()
             limit = time.time() + minutes * 60 + 300
             while job.poll() is None and time.time() < limit:
@@ -331,7 +336,9 @@ def refuse():
         return "the VM checks need a Mac with Apple silicon"
     if not os.path.exists(E2FS + "/mke2fs"):
         return "OpenShell needs mke2fs; install it with: brew install e2fsprogs"
-    busy = [p for p in (GATEWAY, MODEL, LOOPBACK, EVERYWHERE) if listening(p)]
+    if not shutil.which("go"):
+        return "the gateway check builds Bulkhead; install Go with: brew install go"
+    busy = [p for p in (GATEWAY, MODEL, LOOPBACK, EVERYWHERE, GATE) if listening(p)]
     if busy:
         return "port %d is in use; is another check running?" % busy[0]
     return None
@@ -341,6 +348,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--starts", type=int, default=5, help="new guests to time in check 4 (default 5)")
     parser.add_argument("--minutes", type=float, default=10, help="length of check 5; 0 skips it (default 10)")
+    parser.add_argument("--only-gate", action="store_true", help="run only check 6, Bulkhead's gateway")
     parser.add_argument("--results", default="vmcheck-results.jsonl", help="file for every single try")
     args = parser.parse_args()
     reason = refuse()
@@ -358,14 +366,17 @@ def main():
     with open(args.results, "w") as results:
         shell = OpenShell(CACHE)
         try:
-            names = "guest_claude.py", "guest_probe.py", "policy.py"
+            names = "guest_claude.py", "guest_gate.py", "guest_probe.py", "policy.py"
             files = {"opt/vmcheck/" + n: os.path.join(HERE, n) for n in names}
+            files["opt/vmcheck/job.json"] = os.path.join(gate.ROOT, "internal/gateway/modeltest/job.json")
             guest_image = image.build(CACHE, files)
             checks = Checks(shell, mac, guest_image, results)
-            checks.wall()
-            checks.starts(args.starts)
-            if args.minutes:
-                checks.memory(args.minutes)
+            if not args.only_gate:
+                checks.wall()
+                checks.starts(args.starts)
+                if args.minutes:
+                    checks.memory(args.minutes)
+            gate.check(checks)
         finally:
             shell.close()
             say("every guest, process and temporary file is gone")

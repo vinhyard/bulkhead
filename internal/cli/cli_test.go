@@ -39,7 +39,7 @@ func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 		},
 	}
 	var out bytes.Buffer
-	if code := Run(t.Context(), []string{"engines"}, engines, "", &out, io.Discard); code != 0 || out.String() != "second\nstand-in\n" {
+	if code := Run(t.Context(), []string{"engines"}, engines, "", nil, &out, io.Discard); code != 0 || out.String() != "second\nstand-in\n" {
 		t.Errorf("engines: status %d, printed %q", code, out.String())
 	}
 
@@ -50,7 +50,8 @@ func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 	printed, write := io.Pipe()
 	ended := make(chan int, 1)
 	go func() {
-		code := Run(ctx, []string{"daemon", "-engine", "second", "-state", state}, engines, "", write, io.Discard)
+		code := Run(ctx, []string{"daemon", "-engine", "second", "-state", state, "-pay", "plan", "-port", "0"},
+			engines, "", strings.NewReader("sk-ant-oat01-made-up\n"), write, io.Discard)
 		write.Close()
 		ended <- code
 	}()
@@ -82,22 +83,26 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 	empty := t.TempDir()
 	engines := engine.Set{"stand-in": standin.Open}
 	for _, c := range []struct {
-		args []string
-		code int
-		says string
+		args  []string
+		stdin string
+		code  int
+		says  string
 	}{
-		{nil, 2, "usage:"},
-		{[]string{"lnad"}, 2, `unknown command "lnad"`},
-		{[]string{"run", "x"}, 2, `unknown command "run"`},
-		{[]string{"engines", "x"}, 2, "engines takes no arguments"},
-		{[]string{"daemon", "-engine", "stand-in"}, 2, "needs -engine and -state"},
-		{[]string{"daemon", "-engine", "opneshell", "-state", t.TempDir()}, 1, `no engine named "opneshell"; this build has: stand-in`},
-		{[]string{"land", "r1"}, 2, "land needs -state and one run"},
-		{[]string{"review", "-state", empty}, 2, "review needs -state and one run"},
-		{[]string{"land", "-state", empty, "r1"}, 1, "no runs in " + empty},
+		{nil, "", 2, "usage:"},
+		{[]string{"lnad"}, "", 2, `unknown command "lnad"`},
+		{[]string{"run", "x"}, "", 2, `unknown command "run"`},
+		{[]string{"engines", "x"}, "", 2, "engines takes no arguments"},
+		{[]string{"daemon", "-engine", "stand-in"}, "", 2, "needs -engine, -state"},
+		{[]string{"daemon", "-engine", "stand-in", "-state", t.TempDir(), "-pay", "plan"}, "\n", 1, "no credential"},
+		{[]string{"verify-log", "-state", t.TempDir()}, "", 1, "no such file"},
+		{[]string{"daemon", "-engine", "opneshell", "-state", t.TempDir(), "-pay", "key"}, "sk-ant-api03-made-up\n", 1,
+			`no engine named "opneshell"; this build has: stand-in`},
+		{[]string{"land", "r1"}, "", 2, "land needs -state and one run"},
+		{[]string{"review", "-state", empty}, "", 2, "review needs -state and one run"},
+		{[]string{"land", "-state", empty, "r1"}, "", 1, "no runs in " + empty},
 	} {
 		var said bytes.Buffer
-		if code := Run(t.Context(), c.args, engines, "", io.Discard, &said); code != c.code || !strings.Contains(said.String(), c.says) {
+		if code := Run(t.Context(), c.args, engines, "", strings.NewReader(c.stdin), io.Discard, &said); code != c.code || !strings.Contains(said.String(), c.says) {
 			t.Errorf("%q: status %d, said %q; want status %d and %q", c.args, code, said.String(), c.code, c.says)
 		}
 	}
