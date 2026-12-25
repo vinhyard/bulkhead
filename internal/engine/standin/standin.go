@@ -66,12 +66,13 @@ type Engine struct {
 	guests map[string]*guest
 }
 
-// A guest's folder holds its file system and its state. The state file is made
-// last and removed first, so a folder without one is a guest that a killed
-// daemon had half made or half deleted.
+// A guest's folder holds its file system and its state. While it is made or
+// deleted its name ends in half, which no guest's name can, so what a killed
+// daemon left is told apart from a guest and from somebody else's folder.
 const (
 	filesDir  = "files"
 	stateFile = "state.json"
+	half      = ".half-guest"
 )
 
 type guest struct {
@@ -147,36 +148,47 @@ func New(options engine.Options, programs map[string]Program) (*Engine, error) {
 	}
 	for _, entry := range left {
 		dir := filepath.Join(options.StateDir, entry.Name())
-		g, err := reopen(dir)
-		if errors.Is(err, errHalf) {
+		if strings.HasSuffix(dir, half) {
 			if err := os.RemoveAll(dir); err != nil {
 				return nil, err
 			}
 			continue
 		}
+		g, err := reopen(dir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("cannot open %s as a guest: %w", dir, err)
 		}
 		e.guests[entry.Name()] = g
 	}
 	return e, nil
 }
 
-var errHalf = errors.New("guest is half made or half deleted")
-
 func reopen(dir string) (*guest, error) {
 	data, err := os.ReadFile(filepath.Join(dir, stateFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errHalf
-	}
 	if err != nil {
 		return nil, err
 	}
 	var s state
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("%s: %w", dir, err)
+		return nil, err
 	}
 	return openGuest(dir, s)
+}
+
+// makeGuest fills the folder dir+half and renames it to dir.
+func makeGuest(dir string, s state) (*guest, error) {
+	if err := os.Mkdir(filepath.Join(dir+half, filesDir), 0o700); err != nil {
+		return nil, err
+	}
+	g, err := openGuest(dir+half, s)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Rename(dir+half, dir); err != nil {
+		return nil, errors.Join(err, g.files.Close())
+	}
+	g.dir = dir
+	return g, nil
 }
 
 func openGuest(dir string, s state) (*guest, error) {
@@ -208,16 +220,17 @@ func (e *Engine) Create(ctx context.Context, spec engine.Spec) error {
 		return err
 	}
 	dir := filepath.Join(e.dir, spec.Name)
-	// Fails while Delete is still removing an earlier guest of this name.
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	// Delete works without e.mu. Until it is done, an earlier guest of this name
+	// has one of these two folders.
+	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(fmt.Errorf("%s is still there", dir), err)
+	}
+	if err := os.Mkdir(dir+half, 0o700); err != nil {
 		return err
 	}
-	if err := os.Mkdir(filepath.Join(dir, filesDir), 0o700); err != nil {
-		return errors.Join(err, os.RemoveAll(dir))
-	}
-	g, err := openGuest(dir, state{Running: true, Network: clone(spec.Network)})
+	g, err := makeGuest(dir, state{Running: true, Network: clone(spec.Network)})
 	if err != nil {
-		return errors.Join(err, os.RemoveAll(dir))
+		return errors.Join(err, os.RemoveAll(dir+half))
 	}
 	e.guests[spec.Name] = g
 	return nil
@@ -418,7 +431,10 @@ func (e *Engine) Delete(ctx context.Context, name string) error {
 	wait := g.halt()
 	e.mu.Unlock()
 	wait()
-	return errors.Join(g.files.Close(), os.Remove(filepath.Join(g.dir, stateFile)), os.RemoveAll(g.dir))
+	if err := errors.Join(g.files.Close(), os.Rename(g.dir, g.dir+half)); err != nil {
+		return err
+	}
+	return os.RemoveAll(g.dir + half)
 }
 
 // Close implements engine.Engine.

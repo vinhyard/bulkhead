@@ -203,7 +203,7 @@ func TestAStoppedGuestReachesNothing(t *testing.T) {
 }
 
 // Bug: a daemon killed while it deleted a guest could not start again. Delete
-// removes the state file first, so this is what such a kill leaves.
+// renames the guest's folder and then empties it; this is a kill in between.
 func TestAHalfDeletedGuestIsGoneAfterReopening(t *testing.T) {
 	options := engine.Options{StateDir: t.TempDir()}
 	killed, err := standin.New(options, programs)
@@ -213,7 +213,8 @@ func TestAHalfDeletedGuestIsGoneAfterReopening(t *testing.T) {
 	if err := killed.Create(t.Context(), spec); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(options.StateDir, "guest", "state.json")); err != nil {
+	folder := filepath.Join(options.StateDir, "guest")
+	if err := os.Rename(folder, folder+".half-guest"); err != nil {
 		t.Fatal(err)
 	}
 	again, err := standin.New(options, programs)
@@ -225,5 +226,25 @@ func TestAHalfDeletedGuestIsGoneAfterReopening(t *testing.T) {
 	}
 	if err := again.Create(t.Context(), spec); err != nil {
 		t.Errorf("reuse its name: %v", err)
+	}
+}
+
+// Bug: opening the engine deleted every folder it did not know. The owner picks
+// the state folder, so it may hold somebody's work.
+func TestOpeningLeavesAFolderItDidNotMake(t *testing.T) {
+	state := t.TempDir()
+	kept := filepath.Join(state, "renderer", "files", "main.go")
+	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kept, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := standin.New(engine.Options{StateDir: state}, programs)
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(state, "renderer")) {
+		t.Errorf("want an error that names the folder, got: %v", err)
+	}
+	if data, err := os.ReadFile(kept); err != nil || string(data) != "package main\n" {
+		t.Errorf("the file now holds %q, error %v", data, err)
 	}
 }
