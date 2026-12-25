@@ -49,6 +49,14 @@ type change struct {
 	// content is the new file's, and nil if there is none or only the mode
 	// changes. For a link it is the target.
 	content []byte
+	// hidden means review does not show the content, because Git takes it for
+	// binary. A file that was text before is always shown.
+	hidden bool
+}
+
+// isBinary is Git's own test.
+func isBinary(content []byte) bool {
+	return bytes.IndexByte(content[:min(len(content), 8000)], 0) >= 0
 }
 
 // parse reads a patch in the one form takeOut asks for, and applies it to the
@@ -174,9 +182,16 @@ func (p *parser) file() error {
 		if ids[1] != from {
 			return refuse("it was made from another version of %q", path)
 		}
-		if c.content, err = p.content(was); err != nil {
+		old := []byte{}
+		if !made {
+			if old, err = p.read(was.id); err != nil {
+				return err
+			}
+		}
+		if c.content, err = p.content(old); err != nil {
 			return fmt.Errorf("%w in %q", err, path)
 		}
+		c.hidden = isBinary(old) || made && isBinary(c.content)
 		c.new.id = ids[2]
 	}
 	if removed {
@@ -189,7 +204,8 @@ func (p *parser) file() error {
 		return refuse("its files are over %d bytes: %w", MaxContent, engine.ErrTooLarge)
 	}
 	if again {
-		p.changes[at].new, p.changes[at].content = c.new, c.content
+		first := &p.changes[at]
+		first.new, first.content, first.hidden = c.new, c.content, first.hidden || c.hidden
 		return nil
 	}
 	p.at[path] = len(p.changes)
@@ -222,14 +238,7 @@ func headerPath(names string) (string, error) {
 }
 
 // content applies what follows a file's header to the old file.
-func (p *parser) content(was entry) ([]byte, error) {
-	old := []byte{}
-	if was.id != "" {
-		var err error
-		if old, err = p.read(was.id); err != nil {
-			return nil, err
-		}
-	}
+func (p *parser) content(old []byte) ([]byte, error) {
 	if _, ok := p.take("GIT binary patch"); ok {
 		return p.binary(old)
 	}

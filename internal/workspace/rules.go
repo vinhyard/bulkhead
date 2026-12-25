@@ -2,16 +2,21 @@ package workspace
 
 import (
 	"cmp"
+	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
 )
 
-// fold gives names that a Mac's disk takes for the same file the same spelling:
-// it ignores case and some characters nobody can see.
+// fold gives a name one spelling, whatever its case and with the characters
+// nobody can see left out. A Mac's disk takes more names for the same, such as
+// two ways to write an accent; sameNames covers those.
 func fold(name string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Cf, r) {
@@ -41,8 +46,58 @@ func checkPath(p string) error {
 	return nil
 }
 
+// sameNames returns a function that gives every path the disk takes for the same
+// file the same key. It knows the names in the given paths. Which names beyond
+// ASCII are the same is the disk's own rule, so it asks the disk, in a new folder.
+func sameNames(folder string, paths ...[]string) (key func(string) string, err error) {
+	names := map[string]string{} // each name's key
+	plain := true
+	for _, list := range paths {
+		for _, p := range list {
+			for name := range strings.SplitSeq(p, "/") {
+				names[name] = fold(name)
+				plain = plain && !strings.ContainsFunc(name, func(r rune) bool { return r > unicode.MaxASCII })
+			}
+		}
+	}
+	key = func(p string) string {
+		parts := strings.Split(p, "/")
+		for i, name := range parts {
+			if same, ok := names[name]; ok {
+				parts[i] = same
+			} else {
+				parts[i] = fold(name)
+			}
+		}
+		return strings.Join(parts, "/")
+	}
+	if plain {
+		return key, nil
+	}
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		return nil, err
+	}
+	// The first file of a name holds the key for all names that lead to it.
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		file := filepath.Join(folder, name)
+		if held, err := os.ReadFile(file); err == nil {
+			names[name] = string(held)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("this disk cannot hold the name %q: %w", name, err)
+		} else if err := os.WriteFile(file, []byte(names[name]), 0o600); err != nil {
+			return nil, fmt.Errorf("this disk cannot hold the name %q: %w", name, err)
+		}
+	}
+	return key, nil
+}
+
 // tree is every file of one version of a project, by path.
 type tree map[string]entry
+
+func (t tree) paths() []string { return slices.Collect(maps.Keys(t)) }
 
 // with returns the files after the changes.
 func (t tree) with(changes []change) tree {
@@ -57,16 +112,16 @@ func (t tree) with(changes []change) tree {
 	return after
 }
 
-// clashes finds files and folders whose names a Mac's disk takes for the same,
-// and pairs each with the first of that name.
-func (t tree) clashes() map[string]string {
+// clashes finds files and folders that key takes for the same, and pairs each
+// with the first of that name.
+func (t tree) clashes(key func(string) string) map[string]string {
 	first := map[string]string{}
 	found := map[string]string{}
 	for _, file := range slices.Sorted(maps.Keys(t)) {
 		for name := file; name != "."; name = path.Dir(name) {
-			key := fold(name)
-			if other, ok := first[key]; !ok {
-				first[key] = name
+			same := key(name)
+			if other, ok := first[same]; !ok {
+				first[same] = name
 			} else if other != name {
 				found[name] = other
 			}
@@ -88,10 +143,11 @@ func (t tree) links() []string {
 }
 
 // checkChanges holds the changes to the rules that need the whole project.
-// target gives a link's text, and oldContent a file's before the change.
-func checkChanges(before, after tree, changes []change, target func(entry) string, oldContent func(entry) ([]byte, error)) error {
-	had := before.clashes()
-	for name, other := range after.clashes() {
+// key comes from sameNames, target gives a link's text, and oldContent a file's
+// before the change.
+func checkChanges(before, after tree, changes []change, key func(string) string, target func(entry) string, oldContent func(entry) ([]byte, error)) error {
+	had := before.clashes(key)
+	for name, other := range after.clashes(key) {
 		if had[name] == "" {
 			return refuse("a Mac cannot hold both %q and %q", name, other)
 		}
@@ -115,7 +171,7 @@ func checkChanges(before, after tree, changes []change, target func(entry) strin
 	}
 	// A link can also be sent elsewhere by a change to a folder on its way, so
 	// all of them are followed. The project's own may already lead outside.
-	was, is := follower(before, target), follower(after, target)
+	was, is := follower(before, key, target), follower(after, key, target)
 	for _, link := range after.links() {
 		end := is.follow(link)
 		if leaves(end) && (changed[link] || was.follow(link) != end) {
@@ -141,13 +197,16 @@ func checkTarget(link, to string) error {
 	return nil
 }
 
-// linkTargets is the text of every link, by its folded path.
-type linkTargets map[string]string
+// linkTargets is the text of every link, by the key of its path.
+type linkTargets struct {
+	key  func(string) string
+	text map[string]string
+}
 
-func follower(t tree, target func(entry) string) linkTargets {
-	l := linkTargets{}
+func follower(t tree, key func(string) string, target func(entry) string) linkTargets {
+	l := linkTargets{key, map[string]string{}}
 	for _, p := range t.links() {
-		l[fold(p)] = target(t[p])
+		l.text[key(p)] = target(t[p])
 	}
 	return l
 }
@@ -171,7 +230,7 @@ func (l linkTargets) follow(link string) string {
 			continue
 		}
 		done = append(done, name)
-		to, ok := l[fold(strings.Join(done, "/"))]
+		to, ok := l.text[l.key(strings.Join(done, "/"))]
 		if !ok {
 			continue
 		}
@@ -208,17 +267,19 @@ var plainAttributes = []string{
 func programLines(content []byte) []string {
 	var found []string
 	for line := range strings.Lines(string(content)) {
-		fields := strings.Fields(line)
+		// Git splits at these four only. To it a no-break space is part of a name.
+		fields := strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune(" \t\r\n", r) })
 		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
 			continue
 		}
-		macro := strings.Contains(fields[0], "[attr]")
+		// A quoted first word may spell a macro in escapes.
+		macro := strings.Contains(fields[0], "[attr]") || strings.HasPrefix(fields[0], `"`)
 		if macro || slices.ContainsFunc(fields[1:], func(attribute string) bool {
 			name, value, _ := strings.Cut(strings.TrimLeft(attribute, "-!"), "=")
 			driver := (name == "diff" || name == "merge") && value != ""
 			return driver || !slices.Contains(plainAttributes, name) && !strings.HasPrefix(name, "linguist-")
 		}) {
-			found = append(found, strings.Join(fields, " "))
+			found = append(found, line)
 		}
 	}
 	return found

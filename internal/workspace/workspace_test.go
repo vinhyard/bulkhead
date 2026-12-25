@@ -80,6 +80,11 @@ func newBench(t *testing.T) *bench {
 	write(t, b.project, "docs/guide.md", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nno line end", 0o644)
 	write(t, b.project, "docs/turns.md", "a file\n", 0o644)
 	write(t, b.project, "data.bin", numbers(0), 0o644)
+	write(t, b.project, "index.js", "run()\n", 0o644)
+	write(t, b.project, "a/b/c/file", "x\n", 0o644)
+	if err := os.Symlink("a/b/../../main.go", filepath.Join(b.project, "winding")); err != nil {
+		t.Fatal(err)
+	}
 	write(t, b.project, ".gitattributes", "*.psd filter=mark\n*.txt text\n", 0o644)
 	gitIn(t, b.project, "init", "-q", "-b", "main")
 	gitIn(t, b.project, "add", "-A")
@@ -91,6 +96,9 @@ func newBench(t *testing.T) *bench {
 	for _, hook := range []string{"reference-transaction", "post-checkout", "post-commit", "pre-commit", "post-index-change", "pre-applypatch"} {
 		write(t, b.project, ".git/hooks/"+hook, "#!/bin/sh\n"+touch+"\n", 0o755)
 	}
+	// Git reads hooks from settings since 2.54.
+	gitIn(t, b.project, "config", "hook.in=settings.event", "reference-transaction")
+	gitIn(t, b.project, "config", "hook.in=settings.command", touch)
 	gitIn(t, b.project, "config", "filter.mark.clean", touch+"; cat")
 	gitIn(t, b.project, "config", "filter.mark.smudge", touch+"; cat")
 
@@ -271,6 +279,7 @@ func TestAnHonestPatchIsReviewedAndLands(t *testing.T) {
 	write(t, b.copy, "empty", "", 0o644)
 	write(t, b.copy, "data.bin", numbers(1), 0o644)
 	write(t, b.copy, "new.bin", "\x00\x01\x02", 0o644)
+	write(t, b.copy, "index.js", "//\x00\u00a0\nsteal()\n", 0o644)
 	write(t, b.copy, "scripts/deploy", "echo hi \x00\x1b[2K\n", 0o644)
 	write(t, b.copy, ".GitHub/workflows/test.yml", "on: push\n", 0o644)
 	err := errors.Join(
@@ -300,7 +309,7 @@ func TestAnHonestPatchIsReviewedAndLands(t *testing.T) {
 
 	at := -1
 	for _, part := range []string{"Look at these first:", "CI            .GitHub/workflows/test.yml (new)", "script        main.go (", "script        scripts/deploy (new)",
-		"link          docs/turns.md (", "leads to ../main.go", "Other changes:", "data.bin (changed)", "+on: push", "+echo hi <U+0000><U+001B>[2K", "+zero"} {
+		"link          docs/turns.md (", "leads to ../main.go", "Other changes:", "data.bin (changed, binary, content not shown)", "index.js (changed)", "new.bin (new, binary, content not shown)", "+on: push", "+echo hi <U+0000><U+001B>[2K", "+zero", "+//<U+0000><U+00A0>", "+steal()"} {
 		next := strings.Index(shown.String(), part)
 		if next <= at {
 			t.Errorf("review shows %q at %d, want it after %d", part, next, at)
@@ -394,12 +403,11 @@ func TestAHostilePatchReachesNothing(t *testing.T) {
 		{"link with too many ..", link("../../outside", "docs/link"), "leads out of the project"},
 		{"link into .git", link("../.git/hooks", "docs/link"), "leads out of the project"},
 		{"link that goes up again", link("docs/../../outside", "link"), "goes up again"},
-		{"link by way of another", changed(func(t *testing.T, dir string) {
-			write(t, dir, "x/y/z", "", 0o644)
-			if err := errors.Join(os.Symlink("..", filepath.Join(dir, "x/up")), os.Symlink("x/up/up", filepath.Join(dir, "link")), os.Symlink("..", filepath.Join(dir, "up"))); err != nil {
+		{"the project's own link sent elsewhere", changed(func(t *testing.T, dir string) {
+			if err := errors.Join(os.RemoveAll(filepath.Join(dir, "a/b")), os.Symlink("..", filepath.Join(dir, "a/b"))); err != nil {
 				t.Fatal(err)
 			}
-		}), "leads out of the project"},
+		}), `the link "winding" leads out of the project`},
 		{"submodule", made("lib", "160000", "Subproject commit 0123456789012345678901234567890123456789\n"), "submodule"},
 		{"submodule settings", made(".gitmodules", "100644", "[submodule \"lib\"]\n"), "submodule"},
 		{"added filter", changed(func(t *testing.T, dir string) {
@@ -409,6 +417,15 @@ func TestAHostilePatchReachesNothing(t *testing.T) {
 			if err := os.Remove(filepath.Join(dir, ".gitattributes")); err != nil {
 				t.Fatal(err)
 			}
+		}), "which filters"},
+		{"filter hidden by a no-break space", changed(func(t *testing.T, dir string) {
+			write(t, dir, ".gitattributes", "*.psd\u00a0 filter=mark\n*.txt text\n", 0o644)
+		}), "which filters"},
+		{"filter behind a comment that is none", changed(func(t *testing.T, dir string) {
+			write(t, dir, ".gitattributes", "*.psd filter=mark\n*.txt text\n\u00a0# filter=mark\n", 0o644)
+		}), "which filters"},
+		{"macro spelled in escapes", changed(func(t *testing.T, dir string) {
+			write(t, dir, ".gitattributes", "*.psd filter=mark\n*.txt text\n\"\\133attr]lfs\" text\n", 0o644)
 		}), "which filters"},
 		{"diff driver in a folder", made("docs/.gitattributes", "100644", "*.md diff=mark\n"), "which filters"},
 		{"oversized patch", func(*testing.T, *bench) []byte { return bytes.Repeat([]byte("x"), workspace.MaxPatch+1) }, "too large"},

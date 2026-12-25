@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -115,7 +117,11 @@ func (c *checked) apply(ctx context.Context, patch []byte) error {
 		}
 	}
 	after := before.with(c.changes)
-	err = checkChanges(before, after, c.changes,
+	key, err := sameNames(filepath.Join(c.folder, "names"), before.paths(), after.paths(), slices.Collect(maps.Values(targets)))
+	if err != nil {
+		return refuse("%w", err)
+	}
+	err = checkChanges(before, after, c.changes, key,
 		func(link entry) string { return targets[link] },
 		func(old entry) ([]byte, error) { return read(old.id) })
 	if err != nil {
@@ -217,6 +223,9 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 		if change.new.mode == linkMode && change.content != nil {
 			what += ", leads to " + printable(change.content)
 		}
+		if change.hides() {
+			what += ", binary, content not shown"
+		}
 		name := printable([]byte(change.path))
 		if kind := change.kind(); kind != "" {
 			fmt.Fprintf(&first, "  %-12s  %s (%s)\n", kind, name, what)
@@ -233,9 +242,9 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 	}
 	for _, change := range c.changes {
 		args := []string{"diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"}
-		if change.kind() != "" {
-			// One zero byte makes Git call a script binary and hide it, but a shell
-			// still runs it.
+		if !change.hides() {
+			// One zero byte makes Git call a file binary and hide it, but a shell or
+			// a browser still runs it.
 			args = append(args, "--text")
 		}
 		diff, err := c.scratch.run(ctx, nil, append(args, c.base, c.tree, "--", change.path)...)
@@ -249,8 +258,13 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 	return nil
 }
 
+// hides reports whether review leaves the content out. It never does for a file
+// that can run by itself.
+func (c change) hides() bool { return c.hidden && c.kind() == "" }
+
 // printable makes text safe to show in a terminal. Control characters could
-// redraw what the owner reads, and invisible ones reorder it.
+// redraw what the owner reads, invisible ones reorder it, and some spaces look
+// like the ordinary one but do not work like it.
 func printable(text []byte) string {
 	var out strings.Builder
 	for len(text) > 0 {
@@ -258,7 +272,7 @@ func printable(text []byte) string {
 		switch {
 		case r == utf8.RuneError && size == 1:
 			fmt.Fprintf(&out, "<%02X>", text[0])
-		case r == '\n' || r == '\t' || unicode.IsGraphic(r):
+		case r == '\n' || r == '\t' || unicode.IsPrint(r):
 			out.WriteRune(r)
 		default:
 			fmt.Fprintf(&out, "<%U>", r)
@@ -289,6 +303,9 @@ func (c *checked) land(ctx context.Context, branch, message string, when time.Ti
 	}
 	owner := c.project.git()
 	if _, err := owner.run(ctx, bytes.NewReader(pack), "unpack-objects", "-q"); err != nil {
+		return err
+	}
+	if owner, err = owner.withoutHooks(ctx); err != nil {
 		return err
 	}
 	ref := "refs/heads/" + branch

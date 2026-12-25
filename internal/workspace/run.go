@@ -101,12 +101,14 @@ func Land(ctx context.Context, records *ledger.Ledger, state, id string) (branch
 	defer func() { err = errors.Join(err, c.close()) }()
 	branch = "bulkhead/" + run.ID
 	message := fmt.Sprintf("%s\n\nMade by Bulkhead run %s.\n", run.Goal, run.ID)
+	// Before the record, and not during its update, which would keep the daemon
+	// from its records. If only the record fails, landing again makes the same
+	// commit and finds the branch there.
+	if err := c.land(ctx, branch, message, run.Ended); err != nil {
+		return "", err
+	}
 	return branch, records.Update(ctx, id, func(r *ledger.Run) error {
-		// Another land may have come first.
-		if err := r.MayLand(); err != nil {
-			return err
-		}
 		r.State = ledger.Landed
-		return c.land(ctx, branch, message, run.Ended)
+		return nil
 	})
 }

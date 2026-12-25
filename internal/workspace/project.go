@@ -73,7 +73,11 @@ func (p *Project) clone(ctx context.Context, commit, to string) error {
 	}
 	// The Mac would write one file over the other, and the patch would then
 	// remove one of them.
-	for path, other := range files.clashes() {
+	key, err := sameNames(filepath.Join(filepath.Dir(to), "names"), files.paths())
+	if err != nil {
+		return err
+	}
+	for path, other := range files.clashes(key) {
 		return fmt.Errorf("a Mac cannot hold both %q and %q", path, other)
 	}
 	if _, err := (git{}).run(ctx, nil, "init", "-q", "--template=", "--object-format="+p.format, "--initial-branch=bulkhead", to); err != nil {
