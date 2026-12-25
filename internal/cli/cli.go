@@ -7,10 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"runtime/debug"
 
 	"github.com/vinhyard/bulkhead/internal/daemon"
 	"github.com/vinhyard/bulkhead/internal/engine"
+	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/workspace"
 )
 
 const usage = `usage: bulkhead <command>
@@ -18,6 +21,8 @@ const usage = `usage: bulkhead <command>
   version                            print this build and the engine version it is made for
   engines                            list the engines this build has
   daemon -engine NAME -state FOLDER  run the daemon until it is interrupted
+  review -state FOLDER RUN           show a run's patch, scripts, CI and hooks first
+  land -state FOLDER RUN             put a run's patch on a new branch of its project
 `
 
 // Exit statuses of Run.
@@ -38,6 +43,8 @@ func Run(ctx context.Context, args []string, engines engine.Set, madeFor string,
 	switch command {
 	case "daemon":
 		return runDaemon(ctx, rest, engines, stdout, stderr)
+	case "review", "land":
+		return runPatch(ctx, command, rest, stdout, stderr)
 	case "version", "engines":
 		if len(rest) > 0 {
 			fmt.Fprintf(stderr, "bulkhead: %s takes no arguments\n\n%s", command, usage)
@@ -80,4 +87,46 @@ func runDaemon(ctx context.Context, args []string, engines engine.Set, stdout, s
 		return exitFailed
 	}
 	return exitOK
+}
+
+// runPatch runs review or land.
+func runPatch(ctx context.Context, command string, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	state := flags.String("state", "", "the daemon's state folder")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return exitOK
+	} else if err != nil {
+		return exitUsage
+	}
+	if *state == "" || flags.NArg() != 1 {
+		fmt.Fprintf(stderr, "bulkhead: %s needs -state and one run\n\n%s", command, usage)
+		return exitUsage
+	}
+	if err := reviewOrLand(ctx, command, *state, flags.Arg(0), stdout); err != nil {
+		fmt.Fprintf(stderr, "bulkhead: %v\n", err)
+		return exitFailed
+	}
+	return exitOK
+}
+
+func reviewOrLand(ctx context.Context, command, state, id string, stdout io.Writer) (err error) {
+	// Opening the records would make them, in whatever folder was named.
+	if _, err := os.Stat(workspace.Records(state)); err != nil {
+		return fmt.Errorf("no runs in %s: %w", state, err)
+	}
+	records, err := ledger.Open(workspace.Records(state))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, records.Close()) }()
+	if command == "review" {
+		return workspace.Review(ctx, records, state, id, stdout)
+	}
+	branch, err := workspace.Land(ctx, records, state, id)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "run %s is on the new branch %s; no working copy was changed\n", id, branch)
+	return nil
 }

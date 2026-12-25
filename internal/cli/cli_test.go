@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,6 +79,7 @@ func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 // Goal: one program holds the command line. A mistake must fail, so a script
 // around it notices.
 func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
+	empty := t.TempDir()
 	engines := engine.Set{"stand-in": standin.Open}
 	for _, c := range []struct {
 		args []string
@@ -90,10 +92,16 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 		{[]string{"engines", "x"}, 2, "engines takes no arguments"},
 		{[]string{"daemon", "-engine", "stand-in"}, 2, "needs -engine and -state"},
 		{[]string{"daemon", "-engine", "opneshell", "-state", t.TempDir()}, 1, `no engine named "opneshell"; this build has: stand-in`},
+		{[]string{"land", "r1"}, 2, "land needs -state and one run"},
+		{[]string{"review", "-state", empty}, 2, "review needs -state and one run"},
+		{[]string{"land", "-state", empty, "r1"}, 1, "no runs in " + empty},
 	} {
 		var said bytes.Buffer
 		if code := Run(t.Context(), c.args, engines, "", io.Discard, &said); code != c.code || !strings.Contains(said.String(), c.says) {
 			t.Errorf("%q: status %d, said %q; want status %d and %q", c.args, code, said.String(), c.code, c.says)
 		}
+	}
+	if left, err := os.ReadDir(empty); err != nil || len(left) > 0 {
+		t.Errorf("a wrong folder was written to: %v, error %v", left, err)
 	}
 }

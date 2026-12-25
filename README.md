@@ -5,7 +5,8 @@ agent can reach only what its run allows, and only a patch comes back out. It is
 one Go program: a daemon that owns the runs, and a command line that talks to it.
 
 It is not usable yet. So far the repository holds the engine interface, a
-stand-in engine, the run records and the checks. `bulkhead run` does not exist.
+stand-in engine, the run records, the way in and out for a project, and the
+checks. `bulkhead run` does not exist, so nothing makes a run to review yet.
 
 ## What OpenShell does, and what Bulkhead does
 
@@ -48,6 +49,34 @@ The measurement also shaped the engine interface:
 | In audit mode, its default, a denied request went through | has no way to ask for audit mode |
 | Guests reach the Mac by names OpenShell makes up, three of them | has the engine say which one to use, and refuses names known to mean the Mac |
 
+## What goes in, and what comes out
+
+**In:** a fresh clone of the project at one commit, with that commit's history.
+It has no other branch, no remote, and none of the project's settings or hooks.
+Uncommitted work stays on the Mac. A Git worktree works like any other copy.
+Files kept by Git LFS arrive as their pointers.
+
+**Out:** one patch. The guest wrote it, so Bulkhead treats it as hostile. Git
+never reads it: Bulkhead parses it, applies it to the files the run started from,
+and checks each result against the ID the patch gives. It refuses a patch that
+
+- is over 16 MB, changes over 2,000 files, or unpacks to over 64 MB
+- names a path outside the project, or one inside `.git` in any spelling a Mac
+  takes for it
+- adds or changes a link that leads out of the project or into `.git`
+- adds or changes a submodule
+- changes which filters, diff drivers or merge drivers `.gitattributes` names
+- has names a Mac cannot tell apart
+
+| Command | Does |
+| --- | --- |
+| `bulkhead review -state FOLDER RUN` | shows the patch; hooks, CI, scripts, build files, Git settings and links come first |
+| `bulkhead land -state FOLDER RUN` | puts it on the new branch `bulkhead/RUN`, one commit after the one the run started from |
+
+Until `land`, nothing of a run is in the project. `land` changes no working copy
+and runs no hook; merging the branch is up to you. **Code you merge runs like any
+other**, and these checks do not judge what it does, so read the review.
+
 ## Layout
 
 | Folder | Holds |
@@ -60,7 +89,8 @@ The measurement also shaped the engine interface:
 | `internal/engine/standin` | an engine with no VM, for tests |
 | `internal/engine/openshell` | the pinned version and its checksums; the engine comes later |
 | `internal/ledger` | the run records, in SQLite |
-| `internal/gateway`, `workspace`, `policy`, `broker` | what each will do; no code yet |
+| `internal/workspace` | the clone that goes in, the patch that comes out, review and land |
+| `internal/gateway`, `policy`, `broker` | what each will do; no code yet |
 | `vmcheck` | checks on real VMs, run by hand |
 
 ### Adding an engine
