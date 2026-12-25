@@ -46,7 +46,7 @@ The measurement also shaped the engine interface:
 | Guest names over about 19 characters fail | refuses them before anything starts |
 | A stopped guest keeps its files only if its first process still ran | asks for a first process that lasts |
 | In audit mode, its default, a denied request went through | has no way to ask for audit mode |
-| Guests reach the Mac by names OpenShell makes up, three of them | has the engine say which one to use, and refuses every private name in an allowlist |
+| Guests reach the Mac by names OpenShell makes up, three of them | has the engine say which one to use, and refuses names known to mean the Mac |
 
 ## Layout
 

@@ -3,6 +3,7 @@ package enginetest_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -282,5 +283,33 @@ func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), broken.says) {
 			t.Errorf("want a report of %q, got: %v", broken.says, err)
 		}
+	}
+}
+
+type cannotCreate struct {
+	engine.Engine
+	closed *bool
+}
+
+func (cannotCreate) Create(context.Context, engine.Spec) error { return errors.New("no room") }
+
+func (e cannotCreate) Close() error {
+	*e.closed = true
+	return e.Engine.Close()
+}
+
+// Bug: a check that ended early left the engine open, with any program it had
+// started still running on the Mac.
+func TestCheckClosesAnEngineThatCannotCreate(t *testing.T) {
+	open, closed := openSecond(), false
+	err := check(t, func(ctx context.Context, o engine.Options) (engine.Engine, error) {
+		e, err := open(ctx, o)
+		return cannotCreate{e, &closed}, err
+	})
+	if err == nil || !strings.Contains(err.Error(), "create: no room") {
+		t.Errorf("want a report of the failed create, got: %v", err)
+	}
+	if !closed {
+		t.Error("the engine was left open")
 	}
 }

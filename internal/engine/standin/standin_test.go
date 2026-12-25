@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -197,5 +199,31 @@ func TestAStoppedGuestReachesNothing(t *testing.T) {
 	}
 	if after {
 		t.Error("a stopped guest could still reach the gateway")
+	}
+}
+
+// Bug: a daemon killed while it deleted a guest could not start again. Delete
+// removes the state file first, so this is what such a kill leaves.
+func TestAHalfDeletedGuestIsGoneAfterReopening(t *testing.T) {
+	options := engine.Options{StateDir: t.TempDir()}
+	killed, err := standin.New(options, programs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := killed.Create(t.Context(), spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(options.StateDir, "guest", "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	again, err := standin.New(options, programs)
+	if err != nil {
+		t.Fatalf("open again: %v", err)
+	}
+	if err := again.Start(t.Context(), "guest"); !errors.Is(err, engine.ErrNotFound) {
+		t.Errorf("start the half-deleted guest: got %v, want ErrNotFound", err)
+	}
+	if err := again.Create(t.Context(), spec); err != nil {
+		t.Errorf("reuse its name: %v", err)
 	}
 }

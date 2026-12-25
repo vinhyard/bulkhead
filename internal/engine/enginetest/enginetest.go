@@ -1,8 +1,8 @@
 // Package enginetest checks that an engine keeps the rules of package engine.
 //
 // Every engine runs the same checks, which is what lets a caller use any of
-// them. They do not show that a guest's network limits hold; only vmcheck does,
-// on a real guest.
+// them. They do not show that a guest's network limits hold, or that an allowed
+// name cannot resolve to the Mac; that takes a real guest.
 package enginetest
 
 import (
@@ -44,7 +44,7 @@ func Check(ctx context.Context, s Subject, macDir string) error {
 
 	c.refusals()
 	if err := e.Create(ctx, c.spec); err != nil {
-		return errors.Join(append(c.broken, fmt.Errorf("create: %w", err))...)
+		return errors.Join(append(c.broken, fmt.Errorf("create: %w", err), e.Close())...)
 	}
 	c.oneAtATime()
 	c.commands()

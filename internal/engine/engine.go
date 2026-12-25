@@ -54,6 +54,10 @@ var (
 // An engine enforces a guest's network limits from outside the guest, and
 // blocks what they do not allow. An engine that can only log a broken limit is
 // not an Engine.
+//
+// An engine also refuses an allowed host whenever its name resolves to the Mac
+// or to any other private address. Validate cannot: it sees names, and any name
+// can be made to point at the Mac.
 type Engine interface {
 	// HostName is the name a guest uses to reach the Mac. The engine may answer
 	// to others too; Network.Validate refuses those.
@@ -161,7 +165,7 @@ func (c Command) Input() ([]byte, error) {
 // Network is everything a guest may reach. The zero value reaches nothing.
 type Network struct {
 	// GatewayPort is Bulkhead's own port on the Mac, or 0 for none. No other
-	// port on the Mac can be opened.
+	// port on the Mac may open, whatever Allow says.
 	GatewayPort int
 	Allow       []Endpoint
 }
@@ -188,8 +192,9 @@ var validHost = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-
 
 var privateName = regexp.MustCompile(`\.(internal|local|localhost)$`)
 
-// Validate reports the first thing in n that no engine accepts. hostName is the
-// engine's HostName; allowing it would open other ports on the Mac. So would
+// Validate reports the first thing in n that no engine accepts. It catches the
+// names known to mean the Mac; what other names resolve to is the engine's to
+// check. hostName is the engine's HostName; allowing it would open other ports on the Mac. So would
 // other names: OpenShell 0.1.12 also takes host.docker.internal and
 // host.containers.internal for the Mac, and a Mac answers to its own .local name.
 // All of .internal and .local are private names, so no public site is lost.

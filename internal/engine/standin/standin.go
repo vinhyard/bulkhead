@@ -66,7 +66,9 @@ type Engine struct {
 	guests map[string]*guest
 }
 
-// A guest's folder holds its file system and its state.
+// A guest's folder holds its file system and its state. The state file is made
+// last and removed first, so a folder without one is a guest that a killed
+// daemon had half made or half deleted.
 const (
 	filesDir  = "files"
 	stateFile = "state.json"
@@ -99,7 +101,12 @@ func (g *guest) set(s state) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(g.dir, stateFile), data, 0o600); err != nil {
+	// Renamed into place, so a killed daemon never leaves half a state.
+	path := filepath.Join(g.dir, stateFile)
+	if err := os.WriteFile(path+".new", data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".new", path); err != nil {
 		return err
 	}
 	g.state = s
@@ -139,7 +146,14 @@ func New(options engine.Options, programs map[string]Program) (*Engine, error) {
 		return nil, err
 	}
 	for _, entry := range left {
-		g, err := reopen(filepath.Join(options.StateDir, entry.Name()))
+		dir := filepath.Join(options.StateDir, entry.Name())
+		g, err := reopen(dir)
+		if errors.Is(err, errHalf) {
+			if err := os.RemoveAll(dir); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -148,8 +162,13 @@ func New(options engine.Options, programs map[string]Program) (*Engine, error) {
 	return e, nil
 }
 
+var errHalf = errors.New("guest is half made or half deleted")
+
 func reopen(dir string) (*guest, error) {
 	data, err := os.ReadFile(filepath.Join(dir, stateFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errHalf
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +418,7 @@ func (e *Engine) Delete(ctx context.Context, name string) error {
 	wait := g.halt()
 	e.mu.Unlock()
 	wait()
-	return errors.Join(g.files.Close(), os.RemoveAll(g.dir))
+	return errors.Join(g.files.Close(), os.Remove(filepath.Join(g.dir, stateFile)), os.RemoveAll(g.dir))
 }
 
 // Close implements engine.Engine.
