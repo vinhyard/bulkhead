@@ -240,14 +240,25 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 	if rest.Len() > 0 {
 		fmt.Fprintf(w, "\nOther changes:\n%s", rest.String())
 	}
-	for _, change := range c.changes {
+	// Git shows files by path, so each call gets files of one rank. The number
+	// keeps the paths, which have up to maxPath bytes each, within a command line.
+	for rest := c.changes; len(rest) > 0; {
+		n := 1
+		for n < len(rest) && n < 200 && rest[n].rank() == rest[0].rank() {
+			n++
+		}
 		args := []string{"diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"}
-		if !change.hides() {
+		if !rest[0].hides() {
 			// One zero byte makes Git call a file binary and hide it, but a shell or
 			// a browser still runs it.
 			args = append(args, "--text")
 		}
-		diff, err := c.scratch.run(ctx, nil, append(args, c.base, c.tree, "--", change.path)...)
+		args = append(args, c.base, c.tree, "--")
+		for _, change := range rest[:n] {
+			args = append(args, change.path)
+		}
+		rest = rest[n:]
+		diff, err := c.scratch.run(ctx, nil, args...)
 		if err != nil {
 			return err
 		}

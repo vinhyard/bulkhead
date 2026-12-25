@@ -22,6 +22,13 @@ const (
 	// MaxContent is the most bytes all changed files may have together. A small
 	// patch can unpack into a large file.
 	MaxContent = 64 << 20
+	// maxPath and maxDepth bound each path and link target, in bytes and in names.
+	// macOS opens no longer path. Following links gets slow with the depth.
+	maxPath  = 1024
+	maxDepth = 64
+	// maxNames is the most names in all paths and targets together. Each may
+	// become a file in sameNames and a folder object in store.
+	maxNames = 20_000
 )
 
 // ErrRefused means a patch broke a rule. Nothing of it reached the project.
@@ -84,6 +91,7 @@ type parser struct {
 	base    tree
 	read    func(id string) ([]byte, error)
 	room    int // bytes of content still allowed
+	names   int // names read so far
 	changes []change
 	at      map[string]int // where in changes a path is
 }
@@ -116,6 +124,18 @@ func (p *parser) unexpected() error {
 	return refuse("unexpected line %.80q", line)
 }
 
+// bound holds one path or link target to the limits on them.
+func (p *parser) bound(path string) error {
+	n := strings.Count(path, "/") + 1
+	if len(path) > maxPath || n > maxDepth {
+		return refuse("the path %.80q... is over %d bytes or %d folders: %w", path, maxPath, maxDepth, engine.ErrTooLarge)
+	}
+	if p.names += n; p.names > maxNames {
+		return refuse("its paths hold over %d names: %w", maxNames, engine.ErrTooLarge)
+	}
+	return nil
+}
+
 var indexLine = regexp.MustCompile(`^([0-9a-f]{40,64})\.\.([0-9a-f]{40,64})(?: [0-7]{6})?$`)
 
 // file reads everything about one file.
@@ -125,6 +145,12 @@ func (p *parser) file() error {
 		return p.unexpected()
 	}
 	path, err := headerPath(names)
+	if err == nil {
+		err = p.bound(path)
+	}
+	if err == nil {
+		err = checkPath(path)
+	}
 	if err != nil {
 		return err
 	}
@@ -171,6 +197,8 @@ func (p *parser) file() error {
 		return refuse("it does not fit the project: %q is there already, or is not", path)
 	case c.new.mode != fileMode && c.new.mode != executableMode && c.new.mode != linkMode:
 		return refuse("%q gets the mode %q", path, c.new.mode)
+	case !made && !removed && (c.new.mode == linkMode) != (was.mode == linkMode):
+		return refuse("it turns %q into a link, or back, without its content", path)
 	case ids == nil && (made || removed || c.new.mode == was.mode):
 		return refuse("it does not say what happens to %q", path)
 	}
@@ -203,6 +231,14 @@ func (p *parser) file() error {
 	if p.room -= len(c.content); p.room < 0 {
 		return refuse("its files are over %d bytes: %w", MaxContent, engine.ErrTooLarge)
 	}
+	if c.new.mode == linkMode {
+		if err := p.bound(string(c.content)); err != nil {
+			return err
+		}
+		if err := checkTarget(path, string(c.content)); err != nil {
+			return err
+		}
+	}
 	if again {
 		first := &p.changes[at]
 		first.new, first.content, first.hidden = c.new, c.content, first.hidden || c.hidden
@@ -234,7 +270,7 @@ func headerPath(names string) (string, error) {
 	if !okFrom || !okTo || path != other {
 		return "", refuse("it renames a file, or names none: %.200q", names)
 	}
-	return path, checkPath(path)
+	return path, nil
 }
 
 // content applies what follows a file's header to the old file.

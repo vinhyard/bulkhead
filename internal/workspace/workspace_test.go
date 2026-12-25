@@ -85,7 +85,7 @@ func newBench(t *testing.T) *bench {
 	if err := os.Symlink("a/b/../../main.go", filepath.Join(b.project, "winding")); err != nil {
 		t.Fatal(err)
 	}
-	write(t, b.project, ".gitattributes", "*.psd filter=mark\n*.txt text\n", 0o644)
+	write(t, b.project, ".gitattributes", "*.txt text\n*.psd filter=mark", 0o644)
 	gitIn(t, b.project, "init", "-q", "-b", "main")
 	gitIn(t, b.project, "add", "-A")
 	gitIn(t, b.project, "commit", "-q", "-m", "start")
@@ -279,6 +279,8 @@ func TestAnHonestPatchIsReviewedAndLands(t *testing.T) {
 	write(t, b.copy, "empty", "", 0o644)
 	write(t, b.copy, "data.bin", numbers(1), 0o644)
 	write(t, b.copy, "new.bin", "\x00\x01\x02", 0o644)
+	// The line with the filter only gets a line end.
+	write(t, b.copy, ".gitattributes", "*.txt text\n*.psd filter=mark\n*.md text\n", 0o644)
 	write(t, b.copy, "index.js", "//\x00\u00a0\nsteal()\n", 0o644)
 	write(t, b.copy, "scripts/deploy", "echo hi \x00\x1b[2K\n", 0o644)
 	write(t, b.copy, ".GitHub/workflows/test.yml", "on: push\n", 0o644)
@@ -309,7 +311,7 @@ func TestAnHonestPatchIsReviewedAndLands(t *testing.T) {
 
 	at := -1
 	for _, part := range []string{"Look at these first:", "CI            .GitHub/workflows/test.yml (new)", "script        main.go (", "script        scripts/deploy (new)",
-		"link          docs/turns.md (", "leads to ../main.go", "Other changes:", "data.bin (changed, binary, content not shown)", "index.js (changed)", "new.bin (new, binary, content not shown)", "+on: push", "+echo hi <U+0000><U+001B>[2K", "+zero", "+//<U+0000><U+00A0>", "+steal()"} {
+		"Git settings  .gitattributes (changed)", "link          docs/turns.md (", "leads to ../main.go", "Other changes:", "index.js (changed)", "data.bin (changed, binary, content not shown)", "new.bin (new, binary, content not shown)", "+on: push", "+echo hi <U+0000><U+001B>[2K", "+zero", "+//<U+0000><U+00A0>", "+steal()"} {
 		next := strings.Index(shown.String(), part)
 		if next <= at {
 			t.Errorf("review shows %q at %d, want it after %d", part, next, at)
@@ -427,6 +429,9 @@ func TestAHostilePatchReachesNothing(t *testing.T) {
 		{"macro spelled in escapes", changed(func(t *testing.T, dir string) {
 			write(t, dir, ".gitattributes", "*.psd filter=mark\n*.txt text\n\"\\133attr]lfs\" text\n", 0o644)
 		}), "which filters"},
+		{"macro behind a byte order mark", changed(func(t *testing.T, dir string) {
+			write(t, dir, ".gitattributes", "\ufeff\"\\133attr]lfs\" text\n*.txt text\n*.psd filter=mark\n", 0o644)
+		}), "which filters"},
 		{"diff driver in a folder", made("docs/.gitattributes", "100644", "*.md diff=mark\n"), "which filters"},
 		{"oversized patch", func(*testing.T, *bench) []byte { return bytes.Repeat([]byte("x"), workspace.MaxPatch+1) }, "too large"},
 		{"small patch, huge file", changed(func(t *testing.T, dir string) {
@@ -437,6 +442,11 @@ func TestAHostilePatchReachesNothing(t *testing.T) {
 				write(t, dir, "many/"+strings.Repeat("a", i%50+1)+"/"+strings.Repeat("b", i/50+1), "", 0o644)
 			}
 		}), "too large"},
+		{"path of a million folders", made(strings.Repeat("a/", 1<<20)+"a", "100644", "x\n"), "too large"},
+		{"link text of a million names", made("é", "120000", strings.Repeat("a/", 1<<20)+"a"), "too large"},
+		{"a file made a link by its mode", func(*testing.T, *bench) []byte {
+			return []byte("diff --git a/main.go b/main.go\nold mode 100644\nnew mode 120000\n")
+		}, "into a link"},
 		{"names a Mac cannot tell apart", made("MAIN.go", "100644", "x\n"), "cannot hold both"},
 		{"control characters in a name", func(t *testing.T, b *bench) []byte {
 			return bytes.Replace(newFile(t, b, "x", "100644", "x\n"), []byte("a/x b/x"), []byte(`"a/x\033[2K" "b/x\033[2K"`), 1)

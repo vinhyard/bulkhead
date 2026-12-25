@@ -61,6 +61,7 @@ never reads it: Bulkhead parses it, applies it to the files the run started from
 and checks each result against the ID the patch gives. It refuses a patch that
 
 - is over 16 MB, changes over 2,000 files, or unpacks to over 64 MB
+- names a path over 1,024 bytes or 64 folders deep, or too many names in all
 - names a path outside the project, or one inside `.git` in any spelling a Mac
   takes for it
 - adds or changes a link that leads out of the project or into `.git`

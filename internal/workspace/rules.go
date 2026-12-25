@@ -46,6 +46,10 @@ func checkPath(p string) error {
 	return nil
 }
 
+func isASCII(name string) bool {
+	return !strings.ContainsFunc(name, func(r rune) bool { return r > unicode.MaxASCII })
+}
+
 // sameNames returns a function that gives every path the disk takes for the same
 // file the same key. It knows the names in the given paths. Which names beyond
 // ASCII are the same is the disk's own rule, so it asks the disk, in a new folder.
@@ -56,7 +60,7 @@ func sameNames(folder string, paths ...[]string) (key func(string) string, err e
 		for _, p := range list {
 			for name := range strings.SplitSeq(p, "/") {
 				names[name] = fold(name)
-				plain = plain && !strings.ContainsFunc(name, func(r rune) bool { return r > unicode.MaxASCII })
+				plain = plain && isASCII(name)
 			}
 		}
 	}
@@ -77,8 +81,18 @@ func sameNames(folder string, paths ...[]string) (key func(string) string, err e
 	if err := os.Mkdir(folder, 0o700); err != nil {
 		return nil, err
 	}
-	// The first file of a name holds the key for all names that lead to it.
-	for _, name := range slices.Sorted(maps.Keys(names)) {
+	// The first file of a name holds the key for all names that lead to it. Names
+	// in ASCII come last and make none: fold has compared them with each other.
+	inOrder := slices.SortedFunc(maps.Keys(names), func(a, b string) int {
+		if isASCII(a) != isASCII(b) {
+			if isASCII(b) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	for _, name := range inOrder {
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
@@ -87,6 +101,8 @@ func sameNames(folder string, paths ...[]string) (key func(string) string, err e
 			names[name] = string(held)
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("this disk cannot hold the name %q: %w", name, err)
+		} else if isASCII(name) {
+			continue
 		} else if err := os.WriteFile(file, []byte(names[name]), 0o600); err != nil {
 			return nil, fmt.Errorf("this disk cannot hold the name %q: %w", name, err)
 		}
@@ -146,11 +162,9 @@ func (t tree) links() []string {
 // key comes from sameNames, target gives a link's text, and oldContent a file's
 // before the change.
 func checkChanges(before, after tree, changes []change, key func(string) string, target func(entry) string, oldContent func(entry) ([]byte, error)) error {
-	had := before.clashes(key)
+	// CopyIn takes no project that has such names already.
 	for name, other := range after.clashes(key) {
-		if had[name] == "" {
-			return refuse("a Mac cannot hold both %q and %q", name, other)
-		}
+		return refuse("a Mac cannot hold both %q and %q", name, other)
 	}
 	changed := map[string]bool{}
 	for _, c := range changes {
@@ -160,11 +174,6 @@ func checkChanges(before, after tree, changes []change, key func(string) string,
 			return refuse("it changes the submodules in %q", c.path)
 		case ".gitattributes":
 			if err := checkAttributes(c, oldContent); err != nil {
-				return err
-			}
-		}
-		if c.new.mode == linkMode {
-			if err := checkTarget(c.path, target(c.new)); err != nil {
 				return err
 			}
 		}
@@ -184,7 +193,7 @@ func checkChanges(before, after tree, changes []change, key func(string) string,
 // checkTarget holds one new link to a form that means the same everywhere: up
 // first, then down. After a name, ".." depends on what that name is.
 func checkTarget(link, to string) error {
-	if to == "" || len(to) > 1024 || strings.ContainsFunc(to, unicode.IsControl) {
+	if to == "" || strings.ContainsFunc(to, unicode.IsControl) {
 		return refuse("the link %q has an unusable target", link)
 	}
 	down := false
@@ -273,13 +282,13 @@ func programLines(content []byte) []string {
 			continue
 		}
 		// A quoted first word may spell a macro in escapes.
-		macro := strings.Contains(fields[0], "[attr]") || strings.HasPrefix(fields[0], `"`)
+		macro := strings.Contains(fields[0], "[attr]") || strings.Contains(fields[0], `"`)
 		if macro || slices.ContainsFunc(fields[1:], func(attribute string) bool {
 			name, value, _ := strings.Cut(strings.TrimLeft(attribute, "-!"), "=")
 			driver := (name == "diff" || name == "merge") && value != ""
 			return driver || !slices.Contains(plainAttributes, name) && !strings.HasPrefix(name, "linguist-")
 		}) {
-			found = append(found, line)
+			found = append(found, strings.TrimRight(line, "\r\n"))
 		}
 	}
 	return found
@@ -345,15 +354,19 @@ func (c change) kind() string {
 	return ""
 }
 
-// order puts the kinds first and the other changes after them.
-func order(changes []change) {
-	rank := func(c change) int {
-		if at := slices.Index(kinds, c.kind()); at >= 0 {
-			return at
-		}
-		return len(kinds)
+// rank is where review puts a change: the kinds first, content it hides last.
+func (c change) rank() int {
+	if at := slices.Index(kinds, c.kind()); at >= 0 {
+		return at
 	}
+	if c.hides() {
+		return len(kinds) + 1
+	}
+	return len(kinds)
+}
+
+func order(changes []change) {
 	slices.SortStableFunc(changes, func(a, b change) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a.path, b.path))
+		return cmp.Or(cmp.Compare(a.rank(), b.rank()), strings.Compare(a.path, b.path))
 	})
 }
