@@ -10,7 +10,8 @@ import (
 
 // Run is the record of one run: one guest working on one goal.
 type Run struct {
-	ID      string `json:"id"`
+	ID string `json:"id"`
+	// Project is the project's Git folder, which outlives a worktree.
 	Project string `json:"project"`
 	// Commit is the project commit the guest started from.
 	Commit string `json:"commit"`
@@ -112,10 +113,21 @@ func (r Run) check(old Run) error {
 		return fmt.Errorf("%w: run %s cannot go from %s to %s", ErrRefused, r.ID, old.State, r.State)
 	}
 	if r.State == Landed {
-		for _, p := range r.Proof {
-			if !p.Passed {
-				return fmt.Errorf("%w: run %s still needs its %s proof", ErrRefused, r.ID, p.Kind)
-			}
+		r.State = old.State
+		return r.MayLand()
+	}
+	return nil
+}
+
+// MayLand reports why the run's patch may not land yet. Landing writes to the
+// owner's project, so this is asked before it and not only when it is recorded.
+func (r Run) MayLand() error {
+	if r.State != Done {
+		return fmt.Errorf("%w: run %s is %s, and only a run that is %s can land", ErrRefused, r.ID, r.State, Done)
+	}
+	for _, p := range r.Proof {
+		if !p.Passed {
+			return fmt.Errorf("%w: run %s still needs its %s proof", ErrRefused, r.ID, p.Kind)
 		}
 	}
 	return nil

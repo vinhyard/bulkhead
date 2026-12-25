@@ -11,6 +11,7 @@ import (
 
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/workspace"
 )
 
 // Run opens the named engine and the run records in the state folder, then
@@ -20,7 +21,7 @@ func Run(ctx context.Context, engines engine.Set, engineName, state string, out 
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return err
 	}
-	records, err := ledger.Open(filepath.Join(state, "runs.db"))
+	records, err := ledger.Open(workspace.Records(state))
 	if err != nil {
 		return err
 	}
