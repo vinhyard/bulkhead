@@ -189,7 +189,11 @@ func (e *Engine) Create(ctx context.Context, spec engine.Spec) error {
 		return err
 	}
 	dir := filepath.Join(e.dir, spec.Name)
-	if err := os.MkdirAll(filepath.Join(dir, filesDir), 0o700); err != nil {
+	// Fails while Delete is still removing an earlier guest of this name.
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(dir, filesDir), 0o700); err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
 	g, err := openGuest(dir, state{Running: true, Network: clone(spec.Network)})
