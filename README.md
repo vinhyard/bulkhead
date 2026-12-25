@@ -130,7 +130,7 @@ What the limit does not promise:
   cache, for one request at a time. If that cache is lost early, one request can pass
   a run's limit, in the longest measured job by up to about $1.80. After that the run
   is priced as if there were no cache. The day's limit can be passed the same way,
-  once by each run. Without this, long jobs stopped at about half
+  once by each run. Without counting on the cache, long jobs stopped at about half
   their limit.
 - A run whose profile opens one of the four can pass its limit, because nobody can
   know the size of a fetched page beforehand.
