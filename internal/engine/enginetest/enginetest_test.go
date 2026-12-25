@@ -1,0 +1,234 @@
+package enginetest_test
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/vinhyard/bulkhead/internal/engine"
+	"github.com/vinhyard/bulkhead/internal/engine/enginetest"
+)
+
+// second is another engine, sharing nothing with the stand-in: its guests are
+// maps, and what outlives the engine is kept in the test, not in StateDir.
+type second struct{ guests map[string]*mapGuest }
+
+type mapGuest struct {
+	files   map[string]string // guest path to contents
+	links   map[string]bool   // guest paths of links and folders
+	running bool
+}
+
+func openSecond() engine.Factory {
+	guests := map[string]*mapGuest{}
+	return func(context.Context, engine.Options) (engine.Engine, error) { return &second{guests}, nil }
+}
+
+func (*second) HostName() string { return "mac.second.internal" }
+
+func (s *second) busy() bool {
+	for _, g := range s.guests {
+		if g.running {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *second) Create(_ context.Context, spec engine.Spec) error {
+	if err := spec.Validate(s.HostName()); err != nil {
+		return err
+	}
+	if s.guests[spec.Name] != nil {
+		return engine.ErrExists
+	}
+	if s.busy() {
+		return engine.ErrBusy
+	}
+	s.guests[spec.Name] = &mapGuest{files: map[string]string{}, links: map[string]bool{}, running: true}
+	return nil
+}
+
+func (s *second) Start(_ context.Context, name string) error {
+	g := s.guests[name]
+	switch {
+	case g == nil:
+		return engine.ErrNotFound
+	case g.running:
+		return nil
+	case s.busy():
+		return engine.ErrBusy
+	}
+	g.running = true
+	return nil
+}
+
+func (s *second) running(name string) (*mapGuest, error) {
+	g := s.guests[name]
+	if g == nil {
+		return nil, engine.ErrNotFound
+	}
+	if !g.running {
+		return nil, engine.ErrNotRunning
+	}
+	return g, nil
+}
+
+func (s *second) Exec(_ context.Context, name string, c engine.Command) (int, error) {
+	if _, err := s.running(name); err != nil {
+		return 0, err
+	}
+	input, err := c.Input()
+	if err != nil {
+		return 0, err
+	}
+	if c.Args[0] == "false" {
+		return 1, nil
+	}
+	if c.Stdout != nil {
+		_, err = c.Stdout.Write(input)
+	}
+	return 0, err
+}
+
+func (s *second) CopyIn(_ context.Context, name, macPath, guestPath string) error {
+	g, err := s.running(name)
+	if err != nil {
+		return err
+	}
+	if _, there := g.files[guestPath]; there || g.links[guestPath] {
+		return engine.ErrInvalid
+	}
+	return filepath.WalkDir(macPath, func(from string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		to := guestPath + strings.TrimPrefix(from, macPath)
+		if !d.Type().IsRegular() {
+			g.links[to] = true
+			return nil
+		}
+		data, err := os.ReadFile(from)
+		g.files[to] = string(data)
+		return err
+	})
+}
+
+func (s *second) CopyOut(_ context.Context, name, guestPath string, w io.Writer, limit int64) error {
+	g, err := s.running(name)
+	if err != nil {
+		return err
+	}
+	data, ok := g.files[guestPath]
+	switch {
+	case g.links[guestPath]:
+		return engine.ErrInvalid
+	case !ok:
+		return fs.ErrNotExist
+	case int64(len(data)) > limit:
+		return engine.ErrTooLarge
+	}
+	_, err = io.WriteString(w, data)
+	return err
+}
+
+func (s *second) Stop(_ context.Context, name string) error {
+	if s.guests[name] == nil {
+		return engine.ErrNotFound
+	}
+	s.guests[name].running = false
+	return nil
+}
+
+func (s *second) Delete(_ context.Context, name string) error {
+	delete(s.guests, name)
+	return nil
+}
+
+func (s *second) SetNetwork(_ context.Context, name string, n engine.Network) error {
+	if s.guests[name] == nil {
+		return engine.ErrNotFound
+	}
+	return n.Validate(s.HostName())
+}
+
+func check(t *testing.T, open engine.Factory) error {
+	spec := engine.Spec{Name: "guest", Image: "none", Main: []string{"sleep", "infinity"}, CPUs: 2, MemoryMiB: 2048}
+	return enginetest.Check(t.Context(), enginetest.Subject{Open: open, Spec: spec, Folder: "/sandbox"}, t.TempDir())
+}
+
+// Goal: a second engine can be added without changing any caller. Check is the
+// caller here: the stand-in passes through the same one.
+func TestASecondEngineNeedsNoChangeInItsCaller(t *testing.T) {
+	if err := check(t, openSecond()); err != nil {
+		t.Error(err)
+	}
+}
+
+// Each of these engines breaks one measured rule. A caller could not trust the
+// next engine if Check let any of them through.
+
+type cutsInput struct{ engine.Engine }
+
+func (e cutsInput) Exec(ctx context.Context, name string, c engine.Command) (int, error) {
+	if c.Stdin != nil {
+		data, _ := io.ReadAll(io.LimitReader(c.Stdin, engine.MaxStdin))
+		c.Stdin = bytes.NewReader(data)
+	}
+	return e.Engine.Exec(ctx, name, c)
+}
+
+type losesFiles struct{ engine.Engine }
+
+func (e losesFiles) Stop(ctx context.Context, name string) error {
+	if g := e.Engine.(*second).guests[name]; g != nil {
+		clear(g.files)
+	}
+	return e.Engine.Stop(ctx, name)
+}
+
+type opensTheMac struct{ engine.Engine }
+
+func (e opensTheMac) SetNetwork(ctx context.Context, name string, n engine.Network) error {
+	if len(n.Allow) == 1 && n.Allow[0].Host == e.HostName() {
+		return nil
+	}
+	return e.Engine.SetNetwork(ctx, name, n)
+}
+
+type runsTwo struct{ engine.Engine }
+
+func (e runsTwo) Create(ctx context.Context, spec engine.Spec) error {
+	one := e.Engine.(*second).guests["check-one"]
+	if one != nil && one.running && spec.Name != "check-one" {
+		one.running = false
+		defer func() { one.running = true }()
+	}
+	return e.Engine.Create(ctx, spec)
+}
+
+func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
+	for _, broken := range []struct {
+		wrap func(engine.Engine) engine.Engine
+		says string
+	}{
+		{func(e engine.Engine) engine.Engine { return cutsInput{e} }, "4 MiB and one byte of input"},
+		{func(e engine.Engine) engine.Engine { return losesFiles{e} }, "after stop and start"},
+		{func(e engine.Engine) engine.Engine { return opensTheMac{e} }, "allow {Host:mac.second.internal Port:22"},
+		{func(e engine.Engine) engine.Engine { return runsTwo{e} }, "create a second guest beside a running one"},
+	} {
+		open := openSecond()
+		err := check(t, func(ctx context.Context, o engine.Options) (engine.Engine, error) {
+			e, err := open(ctx, o)
+			return broken.wrap(e), err
+		})
+		if err == nil || !strings.Contains(err.Error(), broken.says) {
+			t.Errorf("want a report of %q, got: %v", broken.says, err)
+		}
+	}
+}
