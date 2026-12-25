@@ -33,6 +33,7 @@ type command struct {
 	Limits ledger.Limits
 	Allow  gateway.Allow
 	End    string // ends a run
+	Resume string // lets a stopped run go on under Limits and answers its new token
 	Get    string // answers a run's record
 	Seen   bool   // answers what reached the model
 }
@@ -100,19 +101,32 @@ func do(ctx context.Context, c command, g *gateway.Gateway, records *ledger.Ledg
 		}
 		token, err := g.Add(ctx, c.Add, c.Allow)
 		return map[string]string{"token": token}, err
+	case c.Resume != "":
+		err := records.Update(ctx, c.Resume, func(r *ledger.Run) error {
+			r.State, r.Limits = ledger.Running, c.Limits
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		token, err := g.Add(ctx, c.Resume, c.Allow)
+		return map[string]string{"token": token}, err
 	case c.End != "":
 		g.End(c.End)
 		return map[string]string{}, nil
 	case c.Get != "":
 		return records.Get(ctx, c.Get)
 	}
-	// Only the gateway may know a run token, so none may arrive here.
-	with := 0
-	seen := model.Seen()
-	for _, q := range seen {
-		if strings.Contains(fmt.Sprint(q.Header), "bhr_") || q.Header.Get(gateway.TokenHeader) != "" {
-			with++
-		}
+	type arrival struct {
+		Path, Run, Model string
+		Usage            map[string]any
+		// WithToken is true if the run token arrived too. It never should.
+		WithToken bool
 	}
-	return map[string]int{"requests": len(seen), "with_run_token": with}, nil
+	all := []arrival{}
+	for _, q := range model.Seen() {
+		all = append(all, arrival{q.Path, q.Run, q.Model, q.Usage,
+			strings.Contains(fmt.Sprint(q.Header), "bhr_") || q.Header.Get(gateway.TokenHeader) != ""})
+	}
+	return all, nil
 }

@@ -8,7 +8,11 @@
 //	REPEAT        say the credential it was sent, one character at a time
 //	HANG          start a reply and never finish it
 //	CUT           break the connection in the middle of a reply
+//	LONG          stream eight million bytes
+//	UNCOUNTED     fail to count this prompt's tokens
 //	CMD<<...>>    ask Claude Code to run a command, once
+//	LOOP<<...>>   ask for it again and again, without end
+//	RUN=name      note the request under this name
 package modeltest
 
 import (
@@ -17,8 +21,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +41,11 @@ type Seen struct {
 	Path   string
 	Header http.Header
 	Body   []byte
+	// Run is the name the prompt gave, and Usage what the reply reports, both
+	// for a Messages request that was answered.
+	Run   string
+	Model string
+	Usage map[string]any
 }
 
 // Model is the stand-in. It answers 401 to any credential but its own.
@@ -54,7 +65,8 @@ func (m *Model) Seen() []Seen {
 }
 
 var (
-	command = regexp.MustCompile(`(?s)CMD<<(.*?)>>`)
+	command = regexp.MustCompile(`(?s)(CMD|LOOP)<<(.*?)>>`)
+	named   = regexp.MustCompile(`RUN=(\w+)`)
 	usage   = regexp.MustCompile(`USAGE=(\{.*\})`)
 )
 
@@ -70,7 +82,8 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		return
 	}
 	m.mu.Lock()
-	m.seen = append(m.seen, Seen{q.URL.RequestURI(), q.Header.Clone(), body})
+	at := len(m.seen)
+	m.seen = append(m.seen, Seen{Path: q.URL.RequestURI(), Header: q.Header.Clone(), Body: body})
 	m.mu.Unlock()
 	if q.Header.Get(m.Header) != m.Value {
 		answer(w, http.StatusUnauthorized, map[string]any{"type": "error",
@@ -80,6 +93,11 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	// In the measured jobs, one token took 2.36 bytes or more.
 	tokens := len(body) * 100 / 236
 	if q.URL.Path == "/v1/messages/count_tokens" {
+		if bytes.Contains(body, []byte("UNCOUNTED")) {
+			answer(w, 529, map[string]any{"type": "error",
+				"error": map[string]string{"type": "overloaded_error", "message": "Overloaded"}})
+			return
+		}
 		answer(w, http.StatusOK, map[string]any{"input_tokens": tokens})
 		return
 	}
@@ -134,14 +152,26 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		words = strings.Split(m.Value, "")
 	}
 	var tool map[string]any
-	if found := command.FindStringSubmatch(all); found != nil && !ran && len(r.Tools) > 0 {
+	if found := command.FindStringSubmatch(all); found != nil && (!ran || found[1] == "LOOP") && len(r.Tools) > 0 {
 		tool = map[string]any{"type": "tool_use", "id": fmt.Sprintf("toolu_%d", time.Now().UnixNano()), "name": "Bash",
-			"input": map[string]any{"command": found[1], "description": "check step"}}
+			"input": map[string]any{"command": found[2], "description": "check step"}}
 	}
 	stop := "end_turn"
 	if tool != nil {
 		stop = "tool_use"
 	}
+	if strings.Contains(last, "LONG") {
+		words = slices.Repeat([]string{strings.Repeat("a", 8000)}, 1000)
+	}
+	reported := maps.Clone(used)
+	reported["output_tokens"] = output
+	name := ""
+	if found := named.FindStringSubmatch(all); found != nil {
+		name = found[1]
+	}
+	m.mu.Lock()
+	m.seen[at].Run, m.seen[at].Model, m.seen[at].Usage = name, r.Model, reported
+	m.mu.Unlock()
 	used["output_tokens"] = 1
 	message := map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "model": r.Model,
 		"content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": used}

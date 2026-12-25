@@ -117,14 +117,19 @@ all runs at $20 a day. Before a request goes out, the gateway sets aside the mos
 can cost; afterwards it charges what the model reported. Requests in parallel count
 together. Near a limit it asks Anthropic's free token counter for the exact size,
 which adds one round trip, and shortens the reply to no less than 4,096 tokens. Then
-it answers 429 with `x-should-retry: false`, which ends Claude Code at once.
+it answers 429 with `x-should-retry: false`, which ends Claude Code at once. A run's
+clock stands still while the run is stopped, so it can go on later.
+
+A request that fails for another reason, such as no connection to the model, gets a
+502 that Claude Code may retry. A run may have 12 requests open at once.
 
 What the limit does not promise:
 
 - The gateway counts on the part of a conversation it just saw enter the model's
   cache, for one request at a time. If that cache is lost early, one request can pass
   a run's limit, in the longest measured job by up to about $1.80. After that the run
-  is priced as if there were no cache. Without this, long jobs stopped at about half
+  is priced as if there were no cache. The day's limit can be passed the same way,
+  once by each run. Without this, long jobs stopped at about half
   their limit.
 - A run whose profile opens one of the four can pass its limit, because nobody can
   know the size of a fetched page beforehand.
@@ -135,7 +140,8 @@ tokens removed. Each line holds the hash of the line before, so a changed, moved
 missing line shows. Lines cut from the end show only against a copy of the last hash,
 which `verify-log` prints. The log survives the program being killed, but its last
 lines may not survive a power cut. A request that was open then is charged in full.
-A credential that a guest writes in another form, such as base64, is not recognized.
+Credentials are also removed from names a guest chose, such as a model's or a
+field's. One that a guest writes in another form, such as base64, is not recognized.
 
 ## Layout
 

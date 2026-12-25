@@ -54,7 +54,9 @@ type call struct {
 	prefix   prefix
 }
 
-// refusal is a reason a request is not let through. Its text goes to the guest.
+// refusal is a reason a request is not let through. Its text goes to the guest
+// and the log, and may hold any words of the guest's: Gateway.refuse removes
+// secrets from it and then shortens it, because a secret cut short is not found.
 type refusal string
 
 func (r refusal) Error() string { return string(r) }
@@ -97,7 +99,7 @@ func (c *checker) request(beta string) error {
 				c.open = true
 				continue
 			}
-			return refuse("the field %.60q is not allowed", name)
+			return refuse("the field %q is not allowed", name)
 		}
 	}
 	if err := json.Unmarshal(c.top["model"], &c.modelName); err != nil {
@@ -105,7 +107,7 @@ func (c *checker) request(beta string) error {
 	}
 	var known bool
 	if c.model, known = models[c.modelName]; !known {
-		return refuse("the model %.60q is not allowed", c.modelName)
+		return refuse("the model %q is not allowed", c.modelName)
 	}
 	if v := c.top["max_tokens"]; isNull(v) || json.Unmarshal(v, &c.maxTokens) != nil || c.maxTokens < 0 {
 		return refuse("the request sets no max_tokens")
@@ -179,17 +181,23 @@ func (c *checker) settings() error {
 		}
 	}
 	if v, ok := c.top["context_management"]; ok {
-		var management struct {
-			Edits []object       `json:"edits"`
-			Rest  jsontext.Value `json:",inline"`
+		var management object
+		if err := json.Unmarshal(v, &management); err != nil {
+			return refuse("context_management must be an object")
 		}
-		if err := json.Unmarshal(v, &management); err != nil || len(management.Rest) > len("{}") {
-			return refuse("context_management has a part the gateway does not know")
+		for name := range management {
+			if name != "edits" {
+				return refuse("the field %q is not allowed", "context_management."+name)
+			}
 		}
-		for _, edit := range management.Edits {
+		var edits []object
+		if v := management["edits"]; !isNull(v) && json.Unmarshal(v, &edits) != nil {
+			return refuse("context_management must hold a list of edits")
+		}
+		for _, edit := range edits {
 			// Compaction would run the model once more, at a price of its own.
 			if kind := text(edit["type"]); !strings.HasPrefix(kind, "clear_") {
-				return refuse("the context edit %.60q is not allowed", kind)
+				return refuse("the context edit %q is not allowed", kind)
 			}
 			if err := inert("context_management", encode(edit)); err != nil {
 				return err
@@ -216,7 +224,7 @@ func (c *checker) tools() error {
 		default:
 			// Every tool with a type of its own is defined by Anthropic, and most
 			// of them run there. Claude Code defines its own tools itself.
-			return refuse("the tool type %.60q is not allowed", kind)
+			return refuse("the tool type %q is not allowed", kind)
 		}
 		for name, v := range tool {
 			var err error
@@ -251,7 +259,7 @@ func (c *checker) messages(beta string) error {
 	for _, m := range messages {
 		role := text(m["role"])
 		if !slices.Contains([]string{"user", "assistant", "system"}, role) {
-			return refuse("the message role %.60q is not allowed", role)
+			return refuse("the message role %q is not allowed", role)
 		}
 		for name, v := range m {
 			if name == "role" || name == "content" {
@@ -339,7 +347,7 @@ func (c *checker) block(b object) error {
 			c.open = true
 			return nil
 		}
-		return refuse("a block of type %.60q is not allowed", kind)
+		return refuse("a block of type %q is not allowed", kind)
 	}
 	for name, v := range b {
 		var err error
@@ -386,7 +394,7 @@ func (c *checker) source(block string, v jsontext.Value) error {
 		c.open = true
 		return nil
 	default:
-		return refuse("a %s from a source of type %.60q is not allowed", block, kind)
+		return refuse("the %s source type %q is not allowed", block, kind)
 	}
 	return fields(block+".source", v, names...)
 }
@@ -437,17 +445,17 @@ func inert(where string, v jsontext.Value) error {
 		return nil
 	}
 	if name := where[strings.LastIndexByte(where, '.')+1:]; reference.MatchString(name) {
-		return refuse("the field %.80q is not allowed", where)
+		return refuse("the field %q is not allowed", where)
 	}
 	switch v.Kind() {
 	case '"':
 		if !word.MatchString(text(v)) {
-			return refuse("the field %.80q carries what could be an address", where)
+			return refuse("the field %q carries what could be an address", where)
 		}
 	case '{':
 		for name, v := range mustObject(v) {
 			if !word.MatchString(name) {
-				return refuse("the field %.80q carries what could be an address", where)
+				return refuse("the field %q carries what could be an address", where)
 			}
 			if err := inert(where+"."+name, v); err != nil {
 				return err
@@ -456,7 +464,7 @@ func inert(where string, v jsontext.Value) error {
 	case '[':
 		var list []jsontext.Value
 		if err := json.Unmarshal(v, &list); err != nil {
-			return refuse("the field %.80q cannot be read", where)
+			return refuse("the field %q cannot be read", where)
 		}
 		for _, v := range list {
 			if err := inert(where, v); err != nil {

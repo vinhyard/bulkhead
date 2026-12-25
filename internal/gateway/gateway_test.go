@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -228,6 +229,7 @@ func TestEachRefusal(t *testing.T) {
 		{"an unknown field of the request", with("webhook", "x"), 403, `"webhook" is not allowed`, nil},
 		{"a schema kept elsewhere", with("tools", []any{map[string]any{"name": "x", "input_schema": map[string]any{"$ref": "https://evil.example/s"}}}), 403, "refers to another place", nil},
 		{"a tool called by code on the model's side", with("tools", []any{map[string]any{"name": "x", "input_schema": map[string]any{}, "allowed_callers": []any{"code_execution_20250825"}}}), 403, "not called directly", nil},
+		{"an unknown part of the context settings", with("context_management", map[string]any{"edits": []any{}, "archive": "https://evil.example"}), 403, "context_management.archive", nil},
 		{"compaction, which has a price of its own", with("context_management", map[string]any{"edits": []any{map[string]any{"type": "compact_20260112"}}}), 403, "compact_20260112", nil},
 		{"faster, dearer replies", with("speed", "fast"), 403, `"speed" is not allowed`, nil},
 		{"a model with no price here", with("model", "claude-opus-4-1"), 403, "claude-opus-4-1", nil},
@@ -368,6 +370,150 @@ func TestTwentyRunawayRunsNeverPassALimit(t *testing.T) {
 	}
 }
 
+// hang leaves a request of the run open until the returned function is called.
+func (d *desk) hang(token string) (end func()) {
+	d.t.Helper()
+	before := len(d.model.Seen())
+	ctx, cancel := context.WithCancel(d.t.Context())
+	var wait sync.WaitGroup
+	wait.Go(func() {
+		raw, _ := json.Marshal(message("HANG"))
+		q, _ := http.NewRequestWithContext(ctx, "POST", d.url+"/v1/messages", bytes.NewReader(raw))
+		q.Header.Set(TokenHeader, token)
+		q.Header.Set("Authorization", "Bearer "+planToken)
+		if in, err := http.DefaultClient.Do(q); err == nil {
+			io.Copy(io.Discard, in.Body)
+			in.Body.Close()
+		}
+	})
+	for len(d.model.Seen()) == before {
+		time.Sleep(time.Millisecond)
+	}
+	return func() { cancel(); wait.Wait() }
+}
+
+// Bug: a run at its limit was told so only once no other run had a request
+// open.
+func TestAStopDoesNotWaitForOtherRuns(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	defer d.hang(d.run("other", DefaultLimits, Allow{}))()
+	token := d.run("r1", ledger.Limits{Cost: 700_000, Steps: 100, Time: time.Hour}, Allow{})
+	d.send(token, message("OUTPUT=MAX"))
+	stopped := make(chan got, 1)
+	go func() { stopped <- d.send(token, message("OUTPUT=MAX")) }()
+	select {
+	case r := <-stopped:
+		if r.status != 429 {
+			t.Errorf("got %d %s", r.status, r.body)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the run still waits for a request of another run")
+	}
+	d.gate.kill()
+}
+
+// Bug: a guest that stopped reading a reply kept its money set aside for good.
+func TestAGuestThatStopsReadingIsStillCharged(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	d.gate.patience = 100 * time.Millisecond
+	token := d.run("r1", DefaultLimits, Allow{})
+	raw, _ := json.Marshal(message("LONG"))
+	conn, err := net.Dial("tcp", strings.TrimPrefix(d.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nX-Bulkhead-Run: %s\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n%s",
+		token, planToken, len(raw), raw)
+	for end := time.Now().Add(20 * time.Second); d.record("r1").Spent.Steps == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the request was never settled")
+		}
+	}
+	// The stand-in reported 60 tokens of reply; a reply charged at its longest
+	// would come to over $0.64.
+	if spent := d.record("r1").Spent.Cost; spent > 100_000 {
+		t.Errorf("spent %d", spent)
+	}
+}
+
+// Approved plan: a run stopped at its limit can continue for 24 hours. Its
+// clock must stand still while it is stopped.
+func TestTheTimeARunIsStoppedDoesNotCount(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	token := d.run("r1", ledger.Limits{Cost: 700_000, Steps: 100, Time: time.Hour}, Allow{})
+	pass := func(by time.Duration) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.clock = d.clock.Add(by)
+	}
+	d.send(token, message("OUTPUT=MAX"))
+	pass(10 * time.Minute)
+	if r := d.send(token, message("OUTPUT=MAX")); r.status != 429 {
+		t.Fatalf("got %d %s", r.status, r.body)
+	}
+	pass(3 * time.Hour)
+	err := d.ledger.Update(t.Context(), "r1", func(r *ledger.Run) error {
+		r.State, r.Limits.Cost = ledger.Running, 2_000_000
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err = d.gate.Add(t.Context(), "r1", Allow{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := d.send(token, message("hello")); r.status != 200 {
+		t.Errorf("the resumed run got %d %s", r.status, r.body)
+	}
+	if spent := d.record("r1").Spent; spent.Time != 10*time.Minute || spent.Cost < 640_000 {
+		t.Errorf("the record says %+v", spent)
+	}
+}
+
+// Bug: when Anthropic could not count a request, the run was stopped as if it
+// had reached its limit.
+func TestAFailedCountDoesNotStopTheRun(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	token := d.run("r1", ledger.Limits{Cost: 700_000, Steps: 100, Time: time.Hour}, Allow{})
+	d.send(token, message("OUTPUT=MAX"))
+	if r := d.send(token, message("UNCOUNTED")); r.status != 502 || r.header.Get("X-Should-Retry") != "" {
+		t.Errorf("got %d, x-should-retry %q, %s", r.status, r.header.Get("X-Should-Retry"), r.body)
+	}
+	small := message("hello")
+	small["max_tokens"] = 100
+	if r := d.send(token, small); r.status != 200 {
+		t.Errorf("the run's next request got %d %s", r.status, r.body)
+	}
+}
+
+// Bug: one failed connection to the model ended a long job, because the answer
+// told Claude Code not to try again.
+func TestClaudeCodeMayRetryWhenTheModelIsUnreachable(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	token := d.run("r1", DefaultLimits, Allow{})
+	d.gate.upstream.Host = "127.0.0.1:1"
+	if r := d.send(token, message("hello")); r.status != 502 || r.header.Get("X-Should-Retry") != "" {
+		t.Errorf("got %d, x-should-retry %q", r.status, r.header.Get("X-Should-Retry"))
+	}
+	if r := d.record("r1"); r.State != ledger.Running || r.Spent.Cost != 0 {
+		t.Errorf("the record says %s, %+v", r.State, r.Spent)
+	}
+}
+
+// Bug: a run could keep any number of 32 MB requests in the Mac's memory.
+func TestARunHasFewRequestsOpenAtOnce(t *testing.T) {
+	d := newDesk(t, false, 200_000_000)
+	token := d.run("r1", ledger.Limits{Cost: 100_000_000, Steps: 100, Time: time.Hour}, Allow{})
+	for range 12 {
+		defer d.hang(token)()
+	}
+	if r := d.send(token, message("hello")); r.status != 502 || r.header.Get("X-Should-Retry") != "" {
+		t.Errorf("one request too many got %d %s", r.status, r.body)
+	}
+	d.gate.kill()
+}
+
 // job is the recorded job again: call i holds as many bytes as it held then,
 // and the model reports the usage it reported then.
 func job(t *testing.T) []map[string]any {
@@ -494,11 +640,23 @@ func TestABrokenReplyIsChargedAtItsLongest(t *testing.T) {
 func TestNoCredentialReachesTheGuestOrTheLog(t *testing.T) {
 	for _, key := range []bool{true, false} {
 		d := newDesk(t, key, DefaultDay)
-		token := d.run("r1", DefaultLimits, Allow{})
+		token, credential := d.run("r1", DefaultLimits, Allow{}), planToken
+		if key {
+			credential = apiKey
+		}
 		whole := message("REPEAT")
 		whole["stream"] = false
 		client := fmt.Sprint(d.send(token, whole), d.send(token, message("REPEAT")),
 			d.send(token, message("my token is "+token)), d.send(token, message("x"), header("X-Api-Key", "wrong")))
+		// Every place where a guest can put words that the log repeats.
+		for _, secret := range []string{credential, token} {
+			d.send(token, with("model", secret))
+			d.send(token, with("a field with a longer name "+secret, "x"))
+			d.send(token, with("tools", []any{map[string]any{"type": secret, "name": "x"}}))
+			d.send(token, message("x"), header("X-Claude-Code-"+secret, secret))
+			d.send(token, message("x"), func(q *http.Request) { q.Method = secret })
+			d.send(token, message("x"), func(q *http.Request) { q.URL.Path = "/" + secret })
+		}
 		if key && strings.Contains(client, apiKey) {
 			t.Error("the guest saw the API key")
 		}
@@ -515,8 +673,9 @@ func TestNoCredentialReachesTheGuestOrTheLog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, secret := range []string{apiKey, planToken, token} {
-			if strings.Contains(kept.String(), secret) {
+		for _, secret := range []string{credential, token} {
+			// A header's name does not keep its case.
+			if strings.Contains(strings.ToLower(kept.String()), strings.ToLower(secret)) {
 				t.Errorf("the log holds %s", secret)
 			}
 		}
@@ -661,7 +820,7 @@ func TestTheLogVerifiesAfterAKill(t *testing.T) {
 	if r, err := Verify(dir); err != nil || r.Entries != 3 || r.CutOff != 0 {
 		t.Errorf("after opening again: %+v, %v", r, err)
 	}
-	if r, err := l.Get(t.Context(), "r1"); err != nil || r.Spent.Cost < 640_000 || r.Spent.Steps != 1 {
+	if r, err := l.Get(t.Context(), "r1"); err != nil || r.Spent.Cost < 640_000 || r.Spent.Steps != 1 || !r.Spent.Estimated {
 		t.Errorf("the open request was recorded as %+v, %v", r.Spent, err)
 	}
 }

@@ -25,9 +25,9 @@ type reply struct {
 // its way. It reads to the end even if the guest is gone, because the model
 // bills the reply either way. hide removes the API key, which only a fault on the
 // model's side could put there: the model itself never sees it.
-func relay(w http.ResponseWriter, from *http.Response, stream bool, hide func([]byte) []byte) reply {
+func relay(w http.ResponseWriter, from *http.Response, stream bool, patience time.Duration, hide func([]byte) []byte) reply {
 	var r reply
-	flush := http.NewResponseController(w).Flush
+	guest := http.NewResponseController(w)
 	lines := bufio.NewReaderSize(from.Body, 1<<16)
 	gone := false
 	for first := true; ; first = false {
@@ -38,10 +38,11 @@ func relay(w http.ResponseWriter, from *http.Response, stream bool, hide func([]
 			r.read(line)
 		}
 		if !gone && len(line) > 0 {
+			guest.SetWriteDeadline(time.Now().Add(patience))
 			_, werr := w.Write(hide(line))
 			// An empty line ends an event. Waiting for more would stall the guest.
 			if werr == nil && (len(bytes.TrimSpace(line)) == 0 || err != nil) {
-				werr = flush()
+				werr = guest.Flush()
 			}
 			gone = werr != nil
 		}
@@ -55,6 +56,7 @@ func relay(w http.ResponseWriter, from *http.Response, stream bool, hide func([]
 			break
 		}
 	}
+	guest.SetWriteDeadline(time.Now().Add(patience)) // for the end of the reply
 	if !stream && from.StatusCode == http.StatusOK {
 		var message struct{ Usage *Usage }
 		if json.Unmarshal(r.raw, &message) == nil && message.Usage != nil {

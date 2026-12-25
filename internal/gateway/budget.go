@@ -31,8 +31,10 @@ type run struct {
 	spent    ledger.MicroUSD
 	held     ledger.MicroUSD
 	steps    int
-	stopped  error // why it takes no more requests
+	stopped  error     // why it takes no more requests
+	ended    time.Time // when it stopped; its time stands still from then on
 	refusals int
+	open     int // requests being read, waiting or at the model
 
 	cache cache
 	// us is true once a reply was priced for the US. The guest cannot ask for
@@ -44,7 +46,44 @@ type run struct {
 	announced bool
 }
 
-func (r *run) time(now time.Time) time.Duration { return r.before + now.Sub(r.started) }
+func (r *run) time(now time.Time) time.Duration {
+	if r.stopped != nil {
+		now = r.ended
+	}
+	return r.before + now.Sub(r.started)
+}
+
+// trouble is why a request was not sent although nothing is wrong with it. The
+// run goes on, and Claude Code may try again.
+type trouble string
+
+func (t trouble) Error() string { return string(t) }
+
+const errGone = trouble("the guest hung up before the request was sent")
+
+// maxOpen is how many requests a run may have open. Claude Code sends about ten
+// at most. Each can hold 32 MB several times over in this Mac's memory.
+const maxOpen = 12
+
+// enter counts a request in before its body is read, and leave counts it out.
+func (b *budget) enter(r *run) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r.stopped != nil {
+		return r.stopped
+	}
+	if r.open >= maxOpen {
+		return trouble(fmt.Sprintf("this run already has %d requests open", maxOpen))
+	}
+	r.open++
+	return nil
+}
+
+func (b *budget) leave(r *run) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r.open--
+}
 
 // budget is the money of all runs together.
 type budget struct {
@@ -68,10 +107,10 @@ type hold struct {
 	step      int
 }
 
-// take sets aside the highest price a request can come to. When others hold
-// the money it needs, it waits for them, because they rarely use all of it.
-// ask gets the request's exact size and is only called when the quick estimate
-// does not fit. When nothing fits, the run is stopped.
+// take sets aside the highest price a request can come to. When it would fit if
+// others gave back what they hold, it waits for them, because they rarely use
+// all of it. ask gets the request's exact size and is only called when the quick
+// estimate can never fit. When that cannot either, the run is stopped at once.
 func (b *budget) take(ctx context.Context, r *run, c *call, ask func(context.Context) (int64, error)) (hold, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -92,77 +131,99 @@ func (b *budget) take(ctx context.Context, r *run, c *call, ask func(context.Con
 			b.day, b.spent = today, 0
 		}
 		left := min(r.limits.Cost-r.spent-r.held, b.limit-b.spent-b.held)
-		alone := r.held == 0 && b.held == 0
+		most := min(r.limits.Cost-r.spent, b.limit-b.spent) // once nobody holds any
 
-		e := c.estimate
-		e.fresh, e.us = total, r.us
-		if cached, fresh := r.cache.expect(c.prefix, now); cached > 0 {
-			e.cached = cached
-			e.fresh = min(fresh+fixedTokens, max(total-cached, 0))
-			if asked {
-				e.fresh = max(total-cached, 0)
-			}
-		}
+		e := c.priced(r, total, asked, now, r.cache.lent)
 		h := hold{amount: c.model.highest(e, c.maxTokens), maxTokens: c.maxTokens, cached: e.cached}
 		if c.open {
 			h.amount = max(h.amount, left)
 		}
-		fits := h.amount <= left && left > 0 && (!c.mustAsk || asked)
-		if !fits && !alone {
-			changed := b.changed
-			b.mu.Unlock()
-			var err error
-			select {
-			case <-changed:
-			case <-ctx.Done():
-				err = ctx.Err()
-			}
-			b.mu.Lock()
-			if err != nil {
-				return hold{}, err
-			}
-			continue
+		if h.amount > left {
+			h.maxTokens = c.shorten(e, left)
+			h.amount = c.model.highest(e, h.maxTokens)
 		}
-		if !fits && !asked {
+		// Another request of this run may have the cache on loan. The price once
+		// it is back decides whether waiting can help.
+		later := c.priced(r, total, asked, now, false)
+		whole := c.model.highest(later, c.maxTokens)
+		switch {
+		case !asked && (c.mustAsk || whole > most):
 			b.mu.Unlock()
 			exact, err := ask(ctx)
 			b.mu.Lock()
-			if err != nil && c.mustAsk {
-				return hold{}, refuse("the size of a PDF could not be found: %v", err)
+			if ctx.Err() != nil {
+				return hold{}, errGone
 			}
-			if err == nil {
-				// Anthropic calls its count an estimate that can be off by a little.
-				total = exact + exact/50 + fixedTokens
+			if err != nil {
+				return hold{}, trouble(fmt.Sprintf("the size of the request could not be counted: %v", err))
 			}
-			asked = true
-			continue
-		}
-		if !fits && c.budget == 0 {
-			// The price of a token of reply does not depend on how many there are.
-			perReply := c.model.at(e.cached + e.fresh).output
-			if e.us {
-				perReply = inUS(perReply)
+			// Anthropic calls its count an estimate that can be off by a little.
+			asked, total = true, exact+exact/50+fixedTokens
+		case h.maxTokens == c.maxTokens && h.amount <= left, whole > most && h.maxTokens > 0:
+			r.steps++
+			h.step = r.steps
+			r.held += h.amount
+			b.held += h.amount
+			r.cache.lend(h.cached > 0)
+			return h, nil
+		case whole <= most || c.shorten(later, most) > 0:
+			if err := b.wait(ctx, r.limits.Time-r.time(now)); err != nil {
+				return hold{}, err
 			}
-			spare := int64(left - c.model.highest(e, 0) - 1)
-			if short := spare * perMillion / perReply; spare > 0 && short >= minReply && short < c.maxTokens {
-				h.maxTokens = short
-				h.amount = c.model.highest(e, short)
-				fits = h.amount <= left
-			}
-		}
-		if !fits {
-			if r.limits.Cost-r.spent <= b.limit-b.spent {
-				return hold{}, b.stop(r, "this run reached its limit of $%.2f", dollars(r.limits.Cost))
-			}
+		case r.limits.Cost-r.spent <= b.limit-b.spent:
+			return hold{}, b.stop(r, "this run reached its limit of $%.2f", dollars(r.limits.Cost))
+		default:
 			return hold{}, b.stop(r, "all runs together reached the limit of $%.2f a day", dollars(b.limit))
 		}
-		r.steps++
-		h.step = r.steps
-		r.held += h.amount
-		b.held += h.amount
-		r.cache.lend(h.cached > 0)
-		return h, nil
 	}
+}
+
+// wait returns once money came back or a run's time is up. b.mu must be held.
+func (b *budget) wait(ctx context.Context, most time.Duration) error {
+	changed := b.changed
+	b.mu.Unlock()
+	defer b.mu.Lock()
+	timer := time.NewTimer(most)
+	defer timer.Stop()
+	select {
+	case <-changed:
+	case <-timer.C:
+	case <-ctx.Done():
+		return errGone
+	}
+	return nil
+}
+
+// priced is what the model may charge c for, given the most tokens it has.
+func (c *call) priced(r *run, total int64, exact bool, now time.Time, lent bool) estimate {
+	e := c.estimate
+	e.fresh, e.us = total, r.us
+	if lent {
+		return e
+	}
+	if cached, fresh := r.cache.expect(c.prefix, now); cached > 0 {
+		e.cached, e.fresh = cached, max(total-cached, 0)
+		if !exact {
+			e.fresh = min(fresh+fixedTokens, e.fresh)
+		}
+	}
+	return e
+}
+
+// shorten returns the longest reply that money pays for, or 0 if that is too
+// short to be worth it or the request does not let itself be shortened.
+func (c *call) shorten(e estimate, money ledger.MicroUSD) int64 {
+	// The price of a token of reply does not depend on how many there are.
+	perReply := c.model.at(e.cached + e.fresh).output
+	if e.us {
+		perReply = inUS(perReply)
+	}
+	spare := int64(money - c.model.highest(e, 0) - 1)
+	short := min(spare*perMillion/perReply, c.maxTokens)
+	if c.budget > 0 || short < minReply || c.model.highest(e, short) > money {
+		return 0
+	}
+	return short
 }
 
 // settle replaces what a request held with what it cost.
@@ -187,7 +248,7 @@ func (b *budget) wake() {
 
 // stop ends a run at a limit. b.mu must be held.
 func (b *budget) stop(r *run, format string, args ...any) error {
-	r.stopped = limitError(fmt.Sprintf(format, args...))
+	r.stopped, r.ended = limitError(fmt.Sprintf(format, args...)), b.now()
 	b.wake()
 	return r.stopped
 }
@@ -198,7 +259,7 @@ func (b *budget) end(r *run, why error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r.stopped == nil {
-		r.stopped = why
+		r.stopped, r.ended = why, b.now()
 	}
 	b.wake()
 }
@@ -250,9 +311,9 @@ type stored struct {
 const reach = 20
 
 // expect returns how many of a request's tokens are surely cached, and the
-// most tokens the rest can make.
+// most tokens the rest can make. It does not look at lent.
 func (c *cache) expect(p prefix, now time.Time) (cached, fresh int64) {
-	if c.lost || c.lent || p.unsure {
+	if c.lost || p.unsure {
 		return 0, 0
 	}
 	mark := -1

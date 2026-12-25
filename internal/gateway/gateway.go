@@ -79,6 +79,9 @@ type Gateway struct {
 	kill  context.CancelFunc
 	open  sync.WaitGroup
 	quiet quiet
+	// patience is how long a guest may take to accept a piece of a reply. One
+	// that stops reading would otherwise keep its money set aside for good.
+	patience time.Duration
 
 	mu     sync.Mutex
 	tokens map[[sha256.Size]byte]*run // by the token's hash
@@ -127,15 +130,18 @@ func Open(ctx context.Context, config Config) (*Gateway, error) {
 	today := dayOf(config.Now())
 	b := &budget{limit: config.Day, now: config.Now, day: today, changed: make(chan struct{})}
 	waiting := map[int64]Entry{}
-	costs, steps := map[string]ledger.MicroUSD{}, map[string]int{}
+	used := map[string]ledger.Spent{}
+	charge := func(e Entry, cost ledger.MicroUSD, steps int) {
+		used[e.Run] = add(used[e.Run], ledger.Spent{Cost: cost, Steps: steps, Estimated: e.Estimated})
+	}
 	log, err := openLog(config.Dir, func(e Entry) {
 		switch e.Kind {
 		case Request:
 			waiting[e.Seq] = e
-			steps[e.Run]++
+			charge(e, 0, 1)
 		case Reply:
 			delete(waiting, e.Request)
-			costs[e.Run] += e.Cost
+			charge(e, e.Cost, 0)
 			if dayOf(e.Time) == today {
 				b.spent += e.Cost
 			}
@@ -150,18 +156,18 @@ func Open(ctx context.Context, config Config) (*Gateway, error) {
 		if err != nil {
 			return nil, errors.Join(err, log.close())
 		}
-		costs[e.Run] += e.Reserved
+		charge(e, e.Reserved, 0)
 		b.spent += e.Reserved
 	}
 	// The log is written before the run records, so after a crash it can be ahead.
-	for id, cost := range costs {
+	for id, spent := range used {
 		r, err := config.Ledger.Get(ctx, id)
-		if errors.Is(err, ledger.ErrNotFound) || err == nil && r.Spent.Cost >= cost && r.Spent.Steps >= steps[id] {
+		if errors.Is(err, ledger.ErrNotFound) || err == nil && r.Spent == most(r.Spent, spent) {
 			continue
 		}
 		if err == nil {
 			err = config.Ledger.Update(ctx, id, func(r *ledger.Run) error {
-				r.Spent.Cost, r.Spent.Steps = max(r.Spent.Cost, cost), max(r.Spent.Steps, steps[id])
+				r.Spent = most(r.Spent, spent)
 				return nil
 			})
 		}
@@ -171,7 +177,7 @@ func Open(ctx context.Context, config Config) (*Gateway, error) {
 	}
 
 	g := &Gateway{config: config, upstream: upstream, log: log, budget: b,
-		tokens: map[[sha256.Size]byte]*run{}, runs: map[string]*run{}, hidden: []string{config.Key + config.PlanToken}}
+		patience: 30 * time.Second, tokens: map[[sha256.Size]byte]*run{}, runs: map[string]*run{}, hidden: []string{config.Key + config.PlanToken}}
 	// No proxy from the environment: it would see the credential.
 	g.client = &http.Transport{DisableCompression: true, ForceAttemptHTTP2: true, MaxIdleConnsPerHost: 8,
 		TLSHandshakeTimeout: 20 * time.Second, IdleConnTimeout: 90 * time.Second}
@@ -301,6 +307,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		g.refuse(w, q, nil, errToken, nil)
 		return
 	}
+	if err := g.budget.enter(r); err != nil {
+		g.refuse(w, q, r, err, nil)
+		return
+	}
+	defer g.budget.leave(r)
 	if q.Method != http.MethodPost || q.URL.Path != "/v1/messages" || q.URL.RawQuery != "" && q.URL.RawQuery != "beta=true" {
 		g.refuse(w, q, r, refuse("only POST /v1/messages is allowed"), nil)
 		return
@@ -320,8 +331,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	conn.SetReadDeadline(time.Now().Add(5 * time.Minute))
 	body, err := io.ReadAll(http.MaxBytesReader(w, q.Body, maxBody))
 	conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		g.refuse(w, q, r, refuse("the request could not be read: %v", err), nil)
+	if tooLarge := new(http.MaxBytesError); errors.As(err, &tooLarge) {
+		g.refuse(w, q, r, refuse("the request is larger than %d bytes", tooLarge.Limit), nil)
+		return
+	} else if err != nil {
+		g.refuse(w, q, r, errGone, nil)
 		return
 	}
 	arrived := time.Now()
@@ -371,7 +385,7 @@ func (g *Gateway) forward(w http.ResponseWriter, q *http.Request, r *run, c *cal
 	entry.Model, entry.MaxTokens, entry.Reserved = c.modelName, h.maxTokens, h.amount
 	seq := int64(0)
 	if kept == nil {
-		seq, err = g.log.add(entry)
+		seq, err = g.write(entry)
 	}
 	if err := errors.Join(kept, err); err != nil {
 		// What cannot be logged must not be sent.
@@ -382,7 +396,7 @@ func (g *Gateway) forward(w http.ResponseWriter, q *http.Request, r *run, c *cal
 	defer func() {
 		done.Time, done.Cost = g.budget.now(), cost
 		done.AddedMS = float64(added.Microseconds()) / 1000
-		g.log.add(done) // on failure the log takes nothing more, and add refuses the next request
+		g.write(done) // on failure the log takes nothing more, and add refuses the next request
 	}()
 
 	// The guest hanging up must not end the request: it is billed all the same,
@@ -404,7 +418,7 @@ func (g *Gateway) forward(w http.ResponseWriter, q *http.Request, r *run, c *cal
 		if sent.Load() {
 			cost = h.amount
 		}
-		done.Reason = "no reply: " + g.hide(err.Error())
+		done.Reason = "no reply: " + err.Error()
 		g.answer(w, http.StatusBadGateway, "api_error", "the model could not be reached")
 		return
 	}
@@ -417,7 +431,7 @@ func (g *Gateway) forward(w http.ResponseWriter, q *http.Request, r *run, c *cal
 	}
 	w.WriteHeader(in.StatusCode)
 	added += time.Since(began)
-	got := relay(w, in, c.stream, func(b []byte) []byte {
+	got := relay(w, in, c.stream, g.patience, func(b []byte) []byte {
 		if g.config.Key == "" {
 			return b
 		}
@@ -440,7 +454,7 @@ func (g *Gateway) forward(w http.ResponseWriter, q *http.Request, r *run, c *cal
 		g.budget.learn(r, c.prefix, h, usage, left)
 	}
 	if got.err != nil {
-		done.Reason = "the reply broke off: " + g.hide(got.err.Error())
+		done.Reason = "the reply broke off: " + got.err.Error()
 	}
 	done.Size = len(got.raw)
 	if done.Body, err = g.log.keep([]byte(g.hideReply(got.raw))); err != nil {
@@ -498,8 +512,13 @@ func (g *Gateway) save(r *run) {
 	})
 	if err != nil {
 		g.budget.end(r, refuse("the run's record could not be written"))
-		g.log.add(Entry{Time: g.budget.now(), Kind: Stopped, Run: r.id, Reason: err.Error()})
+		g.write(Entry{Time: g.budget.now(), Kind: Stopped, Run: r.id, Reason: err.Error()})
 	}
+}
+
+func add(a, b ledger.Spent) ledger.Spent {
+	return ledger.Spent{Cost: a.Cost + b.Cost, Estimated: a.Estimated || b.Estimated,
+		Steps: a.Steps + b.Steps, Time: a.Time + b.Time}
 }
 
 // most joins two counts of what a run used. Neither goes down, so the higher of
@@ -513,6 +532,7 @@ func most(a, b ledger.Spent) ledger.Spent {
 func (g *Gateway) refuse(w http.ResponseWriter, q *http.Request, r *run, why error, body []byte) {
 	var limit limitError
 	var who denied
+	var later trouble
 	status, kind := http.StatusForbidden, "permission_error"
 	switch {
 	case errors.As(why, &limit):
@@ -521,9 +541,11 @@ func (g *Gateway) refuse(w http.ResponseWriter, q *http.Request, r *run, why err
 		status, kind = http.StatusTooManyRequests, "rate_limit_error"
 	case errors.As(why, &who):
 		status, kind = http.StatusUnauthorized, "authentication_error"
+	case errors.As(why, &later):
+		status, kind = http.StatusBadGateway, "api_error"
 	}
 	live := false
-	if r != nil {
+	if r != nil && later == "" {
 		var last bool
 		live, last = g.budget.refused(r)
 		if last {
@@ -533,15 +555,21 @@ func (g *Gateway) refuse(w http.ResponseWriter, q *http.Request, r *run, why err
 			g.announce(r)
 		}
 	}
-	// A guest must not be able to fill the Mac's disk with refused requests.
+	// A guest must not be able to fill the Mac's disk with requests that were not
+	// sent. Only refusals of a live run are few, because too many stop it.
 	if unlogged, log := g.quiet.log(live, g.budget.now()); log {
 		if !live {
 			body = nil
 		}
 		entry, _ := g.entry(q, r, Refused, body) // a refusal is logged even without its body
 		entry.Reason, entry.Status, entry.Unlogged = why.Error(), status, unlogged
-		g.log.add(entry)
+		g.write(entry)
 	}
+	// A client that is cut off while it still sends a long request sees a broken
+	// connection, not the answer, and Claude Code would then try again.
+	http.NewResponseController(w).SetReadDeadline(time.Now().Add(g.patience))
+	io.Copy(io.Discard, http.MaxBytesReader(w, q.Body, maxBody))
+	http.NewResponseController(w).SetReadDeadline(time.Time{})
 	g.answer(w, status, kind, why.Error())
 }
 
@@ -555,19 +583,23 @@ func (g *Gateway) announce(r *run) {
 		return
 	}
 	_, why := g.budget.spentBy(r)
-	g.log.add(Entry{Time: g.budget.now(), Kind: Stopped, Run: r.id, Reason: why.Error()})
+	g.write(Entry{Time: g.budget.now(), Kind: Stopped, Run: r.id, Reason: why.Error()})
 	g.save(r)
 }
 
 // answer sends an error of the gateway's own in the form the Messages API uses.
 func (g *Gateway) answer(w http.ResponseWriter, status int, kind, message string) {
 	body, err := json.Marshal(map[string]any{"type": "error",
-		"error": map[string]string{"type": kind, "message": "Bulkhead: " + g.hide(message)}})
+		"error": map[string]string{"type": kind, "message": "Bulkhead: " + g.shown(message)}})
 	if err != nil {
 		status = http.StatusInternalServerError
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Should-Retry", "false")
+	// Asking again helps only when something failed on the way to the model.
+	if status != http.StatusBadGateway {
+		w.Header().Set("X-Should-Retry", "false")
+	}
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(g.patience))
 	w.WriteHeader(status)
 	w.Write(body)
 }
@@ -575,7 +607,7 @@ func (g *Gateway) answer(w http.ResponseWriter, status int, kind, message string
 // entry starts a log entry about a request and keeps its body. The entry is
 // good even if the body could not be kept.
 func (g *Gateway) entry(q *http.Request, r *run, kind Kind, body []byte) (Entry, error) {
-	e := Entry{Time: g.budget.now(), Kind: kind, Method: q.Method, Path: g.hide(q.URL.RequestURI()), Header: map[string]string{}, Size: len(body)}
+	e := Entry{Time: g.budget.now(), Kind: kind, Method: q.Method, Path: q.URL.RequestURI(), Header: map[string]string{}, Size: len(body)}
 	if r != nil {
 		e.Run, e.Estimated = r.id, r.estimated
 	}
@@ -585,7 +617,7 @@ func (g *Gateway) entry(q *http.Request, r *run, kind Kind, body []byte) (Entry,
 			e.Header[strings.ToLower(name)] = removed
 		default:
 			if passed.MatchString(name) {
-				e.Header[strings.ToLower(name)] = g.hide(strings.Join(values, ", "))
+				e.Header[strings.ToLower(name)] = strings.Join(values, ", ")
 			}
 		}
 	}
@@ -594,14 +626,42 @@ func (g *Gateway) entry(q *http.Request, r *run, kind Kind, body []byte) (Entry,
 	return e, err
 }
 
+// write logs an entry. Everything in it that the guest could have chosen is
+// cleared of secrets here and nowhere else, so that no field is forgotten.
+func (g *Gateway) write(e Entry) (int64, error) {
+	e.Reason, e.Method, e.Path = g.shown(e.Reason), g.shown(e.Method), g.hide(e.Path)
+	header := map[string]string{}
+	for name, value := range e.Header {
+		// A header's name does not arrive in the case it was sent in.
+		for _, secret := range g.secrets() {
+			name = strings.ReplaceAll(name, strings.ToLower(secret), removed)
+		}
+		header[name] = g.hide(value)
+	}
+	e.Header = header
+	return g.log.add(e)
+}
+
+// shown makes a text that may quote the guest fit to be read.
+func (g *Gateway) shown(s string) string {
+	const most = 300
+	if s = g.hide(s); len(s) > most {
+		s = strings.ToValidUTF8(s[:most], "") + "..."
+	}
+	return s
+}
+
 const removed = "[removed by Bulkhead]"
+
+func (g *Gateway) secrets() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hidden
+}
 
 // hide removes every credential and run token.
 func (g *Gateway) hide(s string) string {
-	g.mu.Lock()
-	hidden := g.hidden
-	g.mu.Unlock()
-	for _, secret := range hidden {
+	for _, secret := range g.secrets() {
 		s = strings.ReplaceAll(s, secret, removed)
 	}
 	return s
