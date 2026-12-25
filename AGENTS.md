@@ -6,10 +6,11 @@ it says what OpenShell does and what Bulkhead does.
 ## Tests
 
 - **Run no tests or simulations on the owner's Mac**, not even one test.
-  `scripts/check.sh` is fine there: on a Mac it leaves the tests out.
+  `scripts/check.sh` is fine there: on a person's Mac it leaves the tests out.
 - The one exception is the VM checks, `vmcheck/run.py`. Run one at a time, with
   one guest at a time.
-- The project has no hosted checks, by the owner's choice. Add no workflow.
+- Hosted checks run the tests on every pull request, on Linux and on a Mac. Use
+  GitHub's standard runners only, and never add the VM checks to a workflow.
 - A pull request says which tests ran, where, and which did not run.
 - Jobs inside Bulkhead follow the first rule too: a guest does not run the tests
   of the project it works on.
