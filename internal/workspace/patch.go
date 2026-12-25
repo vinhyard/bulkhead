@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -118,8 +119,11 @@ func (c *checked) apply(ctx context.Context, patch []byte) error {
 	}
 	after := before.with(c.changes)
 	key, err := sameNames(filepath.Join(c.folder, "names"), before.paths(), after.paths(), slices.Collect(maps.Values(targets)))
-	if err != nil {
+	if errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EILSEQ) {
 		return refuse("%w", err)
+	}
+	if err != nil {
+		return err // the disk's fault, such as no room, and not the patch's
 	}
 	err = checkChanges(before, after, c.changes, key,
 		func(link entry) string { return targets[link] },
@@ -247,18 +251,30 @@ func (c *checked) show(ctx context.Context, w io.Writer) error {
 		for n < len(rest) && n < 200 && rest[n].rank() == rest[0].rank() {
 			n++
 		}
+		paths := []string{c.base, c.tree, "--"}
+		for _, change := range rest[:n] {
+			paths = append(paths, change.path)
+		}
+		// Git says nothing about a path that matches no file, and the owner would
+		// land a change that review did not show.
+		names, err := c.scratch.run(ctx, nil, append([]string{"diff-tree", "-r", "-z", "--name-only", "--no-renames"}, paths...)...)
+		if err != nil {
+			return err
+		}
+		found := strings.Split(string(names), "\x00")
+		for _, change := range rest[:n] {
+			if !slices.Contains(found, change.path) {
+				return fmt.Errorf("git does not show the change to %q", change.path)
+			}
+		}
 		args := []string{"diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"}
 		if !rest[0].hides() {
 			// One zero byte makes Git call a file binary and hide it, but a shell or
 			// a browser still runs it.
 			args = append(args, "--text")
 		}
-		args = append(args, c.base, c.tree, "--")
-		for _, change := range rest[:n] {
-			args = append(args, change.path)
-		}
 		rest = rest[n:]
-		diff, err := c.scratch.run(ctx, nil, args...)
+		diff, err := c.scratch.run(ctx, nil, append(args, paths...)...)
 		if err != nil {
 			return err
 		}

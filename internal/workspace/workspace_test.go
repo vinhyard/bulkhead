@@ -284,6 +284,10 @@ func TestAnHonestPatchIsReviewedAndLands(t *testing.T) {
 	write(t, b.copy, "index.js", "//\x00\u00a0\nsteal()\n", 0o644)
 	write(t, b.copy, "scripts/deploy", "echo hi \x00\x1b[2K\n", 0o644)
 	write(t, b.copy, ".GitHub/workflows/test.yml", "on: push\n", 0o644)
+	// Bug: on a Mac, review listed names with a separate accent and left out their
+	// content.
+	write(t, b.copy, ".GitHub/workflows/e\u0301.yml", "on: accent\n", 0o644)
+	write(t, b.copy, "docs/e\u0301.md", "accent in docs\n", 0o644)
 	err := errors.Join(
 		os.Remove(filepath.Join(b.copy, "old name.txt")),
 		os.Remove(filepath.Join(b.copy, "docs/turns.md")),
@@ -311,7 +315,7 @@ func TestAnHonestPatchIsReviewedAndLands(t *testing.T) {
 
 	at := -1
 	for _, part := range []string{"Look at these first:", "CI            .GitHub/workflows/test.yml (new)", "script        main.go (", "script        scripts/deploy (new)",
-		"Git settings  .gitattributes (changed)", "link          docs/turns.md (", "leads to ../main.go", "Other changes:", "index.js (changed)", "data.bin (changed, binary, content not shown)", "new.bin (new, binary, content not shown)", "+on: push", "+echo hi <U+0000><U+001B>[2K", "+zero", "+//<U+0000><U+00A0>", "+steal()"} {
+		"Git settings  .gitattributes (changed)", "link          docs/turns.md (", "leads to ../main.go", "Other changes:", "index.js (changed)", "data.bin (changed, binary, content not shown)", "new.bin (new, binary, content not shown)", "+on: accent", "+on: push", "+echo hi <U+0000><U+001B>[2K", "+accent in docs", "+zero", "+//<U+0000><U+00A0>", "+steal()"} {
 		next := strings.Index(shown.String(), part)
 		if next <= at {
 			t.Errorf("review shows %q at %d, want it after %d", part, next, at)

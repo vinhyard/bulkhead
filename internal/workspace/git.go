@@ -28,6 +28,9 @@ var safe = []string{
 	"-c", "core.fsmonitor=false",
 	"-c", "gc.auto=0",
 	"-c", "maintenance.auto=false",
+	// On a Mac, git init turns this on, and Git then respells accents in the paths
+	// it is given. Such a path can match no file, or another one.
+	"-c", "core.precomposeunicode=false",
 	// Git refuses other spellings of .git that a Mac or Windows disk takes for it.
 	"-c", "core.protectHFS=true",
 	"-c", "core.protectNTFS=true",
