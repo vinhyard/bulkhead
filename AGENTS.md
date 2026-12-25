@@ -5,15 +5,14 @@ it says what OpenShell does and what Bulkhead does.
 
 ## Tests
 
-- **Run no tests or simulations on the owner's Mac**, not even one test. Hosted
-  checks run them. `go build`, `go vet` and `gofmt` are fine there.
-- The one exception is the VM checks, `vmcheck/run.py`, because hosted runners
-  cannot start those VMs. Run one at a time, with one guest at a time.
-- Jobs inside Bulkhead follow this rule too: a guest does not run the tests of
-  the project it works on. That project's own checks test the patch.
-- To run the tests without a pull request, push a branch named `tmp/<words>`, or
-  `tmp/mac-<words>` for the Mac as well. Delete the branch afterwards.
-- Never add the VM checks to a workflow.
+- **Run no tests or simulations on the owner's Mac**, not even one test.
+  `scripts/check.sh` is fine there: on a Mac it leaves the tests out.
+- The one exception is the VM checks, `vmcheck/run.py`. Run one at a time, with
+  one guest at a time.
+- The project has no hosted checks, by the owner's choice. Add no workflow.
+- A pull request says which tests ran, where, and which did not run.
+- Jobs inside Bulkhead follow the first rule too: a guest does not run the tests
+  of the project it works on.
 - Test what somebody asked for or a bug you fixed, and say which in a comment.
 
 ## Pull requests
@@ -22,7 +21,7 @@ it says what OpenShell does and what Bulkhead does.
   `Built by: <tool> <model> <effort>`
 - Name commits and pull requests `type: summary`, with the type `feat`, `fix`,
   `docs`, `test`, `refactor`, `perf` or `chore`.
-- Merge only with the Linux check green.
+- Run `scripts/check.sh` first.
 
 ## Code
 

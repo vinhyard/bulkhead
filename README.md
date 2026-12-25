@@ -74,13 +74,12 @@ measure it as `vmcheck` measures OpenShell's.
 
 ## Checks
 
-| Check | Runs | Where |
-| --- | --- | --- |
-| Build, vet and tests | every pull request, and `main` | hosted Linux |
-| The same | `main`, and on request | hosted Mac |
-| VM checks | by hand | the owner's Mac |
+The project has no hosted checks. People run these by hand:
 
-Hosted Macs cannot start a VM, so no workflow runs the [VM checks](vmcheck/README.md).
+| Check | Where |
+| --- | --- |
+| `scripts/check.sh`: format, modules, build and vet | anywhere |
+| The tests, also in `scripts/check.sh` | anywhere but a Mac |
+| [VM checks](vmcheck/README.md) | the owner's Mac |
 
-To request the Mac job, start the Mac workflow by hand, or push a branch named
-`tmp/mac-<words>`.
+On a Mac `scripts/check.sh` leaves the tests out and says so.

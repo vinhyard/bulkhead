@@ -1,12 +1,8 @@
 #!/bin/sh
-# Everything a hosted check runs. A Mac outside CI is somebody's own computer,
-# where this project's rules allow no tests.
+# Checks the whole module. On a Mac it leaves the tests out: a Mac is somebody's
+# own computer, where this project's rules allow none.
 set -eu
 cd "$(dirname "$0")/.."
-if [ "$(uname)" = Darwin ] && [ "${CI:-}" != true ]; then
-	echo "check.sh: tests run only in hosted checks; push a tmp/ branch instead (see AGENTS.md)" >&2
-	exit 2
-fi
 
 unformatted=$(gofmt -l .)
 if [ -n "$unformatted" ]; then
@@ -20,7 +16,11 @@ go mod verify
 mkdir -p dist
 go build -o dist/bulkhead ./cmd/bulkhead
 go vet ./...
-go test -race -v ./...
+if [ "$(uname)" = Darwin ]; then
+	echo "== tests NOT run: this is a Mac (see AGENTS.md)"
+else
+	go test -race -v ./...
+fi
 
 echo "== the built program"
 ./dist/bulkhead version

@@ -1,8 +1,8 @@
 # VM checks
 
-These measure the pinned OpenShell on a real Mac, with real VMs. **No workflow
-runs them**: hosted Macs cannot start a VM, and `run.py` refuses to start when
-`CI` is set. Unlike the project's tests, they may run on the owner's Mac.
+These measure the pinned OpenShell on a real Mac, with real VMs. **Run them
+by hand**: hosted Macs cannot start a VM, and `run.py` refuses to start when `CI`
+is set. Unlike the project's tests, they may run on the owner's Mac.
 
 ```sh
 brew install e2fsprogs   # OpenShell needs its mke2fs
