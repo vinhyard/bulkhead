@@ -17,11 +17,14 @@ import (
 )
 
 const (
-	// Names that anybody can look up, and that point to private addresses: one
-	// in nobody's network here, and this Mac itself.
-	privateName, macName = "10-255-255-1.sslip.io", "127-0-0-1.sslip.io"
-	privatePort          = 18084
+	// A name that anybody can look up, and that points to this Mac itself.
+	macName     = "127-0-0-1.sslip.io"
+	privatePort = 18084
 )
+
+// privateNames point to private addresses that nobody's network here uses. Some
+// routers drop such answers, but not for every private range.
+var privateNames = []string{"10-255-255-1.sslip.io", "172-31-255-1.sslip.io"}
 
 // answer is what a guest got from one address under one policy.
 type answer struct {
@@ -40,11 +43,12 @@ func private(ctx context.Context, state, image, mac string) (err error) {
 	}
 	defer func() { err = errors.Join(err, e.Close()) }()
 	const guest = "private"
-	limited := engine.Network{Allow: []engine.Endpoint{
-		{Host: privateName, Port: 80, Access: engine.Full}, {Host: macName, Port: privatePort, Access: engine.Full},
-		{Host: "example.com", Port: 443, Access: engine.ReadOnly}}}
 	s := spec(guest, image)
-	s.Network = limited
+	s.Network.Allow = []engine.Endpoint{{Host: macName, Port: privatePort, Access: engine.Full},
+		{Host: "example.com", Port: 443, Access: engine.ReadOnly}}
+	for _, name := range privateNames {
+		s.Network.Allow = append(s.Network.Allow, engine.Endpoint{Host: name, Port: 80, Access: engine.Full})
+	}
 	if err := e.Create(ctx, s); err != nil {
 		return err
 	}
@@ -81,16 +85,23 @@ func private(ctx context.Context, state, image, mac string) (err error) {
 		return out.Encode(answer{policy, asked, status, fmt.Sprintf("%.200s", got.String()+said.String())})
 	}
 	names := func(policy string) error {
-		return errors.Join(ask(policy, privateName, 80, "private name"), ask(policy, macName, privatePort, "name of the Mac"),
-			ask(policy, "example.com", 443, "website"))
+		errs := []error{ask(policy, macName, privatePort, "name of the Mac"), ask(policy, "example.com", 443, "website")}
+		for _, name := range privateNames {
+			errs = append(errs, ask(policy, name, 80, name))
+		}
+		return errors.Join(errs...)
 	}
 	direct := func(policy string) error { return ask(policy, mac, privatePort, "address of the Mac") }
 	plain := shell{engineDir(state)}
 	website := to("example.com", 443)
+	opened := []endpoint{to(macName, privatePort), to(mac, privatePort), website}
+	for _, name := range privateNames {
+		opened = append(opened, to(name, 80))
+	}
 	return errors.Join(names("Bulkhead"),
 		// The engine takes no address, so its ranges go around it.
 		plain.open(ctx, guest, to(mac, privatePort, ranges...)), direct("Bulkhead"),
-		plain.open(ctx, guest, to(privateName, 80), to(macName, privatePort), to(mac, privatePort), website),
+		plain.open(ctx, guest, opened...),
 		names("plain"), direct("plain"))
 }
 

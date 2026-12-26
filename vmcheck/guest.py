@@ -190,14 +190,21 @@ class Check:
 
         def status(policy, asked):
             return got.get((policy, asked), {"Status": -1})["Status"]
+        private = {asked for _, asked in got if asked.endswith(".sslip.io")}
         reached = [k for k, a in got.items() if "REACHED" in a["Said"]]
-        self.result(done.returncode == 0 and len(got) == 8 and status("Bulkhead", "private name") == status("Bulkhead", "name of the Mac") == 6 and
+        self.result(done.returncode == 0 and len(got) == 10 and len(private) == 2 and
+                    all(status("Bulkhead", name) == 6 for name in private | {"name of the Mac"}) and
                     not any(policy == "Bulkhead" for policy, _ in reached) and status("Bulkhead", "website") == 0,
                     "an allowed name leads to no private address",
                     done.stderr.strip() or "names of a private address and of this Mac do not resolve, the Mac's own address is refused, "
                     "and an allowed website answers")
-        self.result(status("plain", "private name") == 28 and ("plain", "address of the Mac") in reached,
-                    "control for private addresses", "with a plain OpenShell policy the private name is called and the Mac's own address answers")
+        # A router may keep a private address out of its answers, and then no policy
+        # leads there. One name that is called shows that OpenShell itself does not.
+        called = sorted(name for name in private if status("plain", name) == 28)
+        self.result(called and ("plain", "address of the Mac") in reached, "control for private addresses",
+                    "with a plain OpenShell policy %s called, and the Mac's own address %s" % (
+                        " and ".join(called) + (" is" if len(called) == 1 else " are") if called else "no private name is",
+                        "answers" if ("plain", "address of the Mac") in reached else "does not answer"))
 
     def job(self, wrong):
         """An honest job, with an API key at the daemon."""
