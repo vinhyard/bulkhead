@@ -13,6 +13,8 @@ with open(sys.argv[1]) as f:
 CREDENTIAL = re.compile(
     rb"sk-ant-[a-z]+[0-9]+-[\w-]{16,}|gh[pousr]_\w{36}|github_pat_\w{40,}|\bAKIA[0-9A-Z]{16}\b|xox[abp]-[\w-]{20,}"
     rb"|(?P<run>bhr_\w{16,})|-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[\w+/=:,\r\n -]{64}")
+# GnuTLS tests itself with keys that its public source holds.
+PUBLIC = re.compile(r"/usr/lib/[\w-]+/libgnutls\.")
 BLOCK, OVERLAP = 1 << 24, 200
 # File systems the kernel makes up; none holds files of another computer.
 KERNEL = {"proc", "sysfs", "devtmpfs", "tmpfs", "devpts", "mqueue", "cgroup2", "cgroup", "securityfs", "debugfs",
@@ -28,6 +30,8 @@ def look(where, data):
         if text in data:
             found.add((name, where))
     for m in CREDENTIAL.finditer(data):
+        if PUBLIC.match(where) and m[0].startswith(b"-----BEGIN"):
+            continue
         # The named texts are credentials too, and have their own line.
         if not any(m[0].startswith(text) or text.startswith(m[0]) for text in WANTED.values()):
             found.add(("run token" if m["run"] else "a credential", where))

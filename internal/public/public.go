@@ -73,8 +73,8 @@ func cut(from, hole netip.Prefix) []netip.Prefix {
 	return append(cut(low, hole), cut(netip.PrefixFrom(middle, from.Bits()+1), hole)...)
 }
 
-// Is reports whether an address is on the public internet.
-func Is(address netip.Addr) bool {
-	in := func(p netip.Prefix) bool { return p.Contains(address.Unmap()) }
-	return slices.ContainsFunc(whole, in) && !slices.ContainsFunc(special, in)
+// Is reports whether an address is in one of the Ranges.
+func Is(address netip.Addr) (bool, error) {
+	ranges, err := Ranges()
+	return slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Contains(address.Unmap()) }), err
 }

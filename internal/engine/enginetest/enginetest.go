@@ -138,6 +138,12 @@ func (c *checker) copies(macDir string) {
 		c.fail("copy a project in: %v", err)
 		return
 	}
+	// The Mac's own path leads nowhere in the guest: only the copy is there.
+	var out bytes.Buffer
+	status, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat", filepath.Join(project, "src", "main.go")}, Stdout: &out})
+	if status == 0 || err != nil || out.Len() > 0 {
+		c.fail("read a file of the Mac by its path there: got %q, status %d, error %v, want a failing command", out.String(), status, err)
+	}
 	c.want("copy over a folder already there", c.engine.CopyIn(c.ctx, c.spec.Name, project, guestProject), engine.ErrInvalid)
 	c.kept("after copy in")
 
@@ -159,9 +165,15 @@ func (c *checker) kept(when string) {
 }
 
 func (c *checker) stopAndStart() {
-	c.endsCommand("stop", c.engine.Stop)
-	c.want("stop again", c.engine.Stop(c.ctx, c.spec.Name), nil)
+	c.endsCommand("the end of its context", context.Canceled, func(cancel func()) error { cancel(); return nil })
 	_, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
+	c.want("run a command after one was cut off by its context", err, engine.ErrNotRunning)
+	c.want("start a guest whose command was cut off", c.engine.Start(c.ctx, c.spec.Name), nil)
+	c.kept("after a command was cut off")
+
+	c.endsCommand("stop", engine.ErrNotRunning, func(func()) error { return c.engine.Stop(c.ctx, c.spec.Name) })
+	c.want("stop again", c.engine.Stop(c.ctx, c.spec.Name), nil)
+	_, err = c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
 	c.want("run a command in a stopped guest", err, engine.ErrNotRunning)
 
 	c.want("create a second guest beside a stopped one", c.engine.Create(c.ctx, c.other), nil)
@@ -183,9 +195,10 @@ func (w *firstWrite) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// endsCommand checks that a command in the middle of its work ends when end
-// stops or deletes the guest. The project must have been copied in.
-func (c *checker) endsCommand(what string, end func(context.Context, string) error) {
+// endsCommand checks that a command in the middle of its work ends with the error
+// want when end stops or deletes the guest, or cancels the command's context. The
+// project must have been copied in.
+func (c *checker) endsCommand(what string, want error, end func(cancel func()) error) {
 	const patience = 30 * time.Second
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
@@ -207,13 +220,13 @@ func (c *checker) endsCommand(what string, end func(context.Context, string) err
 	case <-time.After(patience):
 		c.fail("tail -f printed nothing in %s", patience)
 	}
-	c.want(what, end(c.ctx, c.spec.Name), nil)
+	c.want(what, end(cancel), nil)
 	if !started {
 		return
 	}
 	select {
 	case err := <-ended:
-		c.want("a command running during "+what, err, engine.ErrNotRunning)
+		c.want("a command running during "+what, err, want)
 	case <-time.After(patience):
 		c.fail("a command was still running %s after %s", patience, what)
 	}
@@ -248,7 +261,7 @@ func (c *checker) reopened() {
 }
 
 func (c *checker) deletes() {
-	c.endsCommand("delete", c.engine.Delete)
+	c.endsCommand("delete", engine.ErrNotRunning, func(func()) error { return c.engine.Delete(c.ctx, c.spec.Name) })
 	c.want("delete it again", c.engine.Delete(c.ctx, c.spec.Name), nil)
 	c.want("start a deleted guest", c.engine.Start(c.ctx, c.spec.Name), engine.ErrNotFound)
 	c.want("reuse a deleted guest's name", c.engine.Create(c.ctx, c.spec), nil)

@@ -201,6 +201,12 @@ func (e *Engine) Exec(ctx context.Context, name string, command engine.Command) 
 		return 0, nil
 	}
 	if ctx.Err() != nil {
+		// OpenShell lets a command go on whose caller has gone.
+		stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if err := e.Stop(stopping, name); err != nil && !errors.Is(err, engine.ErrNotFound) {
+			return 0, fmt.Errorf("a command may still run in %s: %w", name, err)
+		}
 		return 0, ctx.Err()
 	}
 	// A command that ended with its guest looks like one that ended by itself,

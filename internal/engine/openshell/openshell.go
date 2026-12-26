@@ -247,8 +247,10 @@ func (e *Engine) start(ctx context.Context) error {
 		if err := os.RemoveAll(tls() + ".new"); err != nil {
 			return err
 		}
-		_, err := e.command(ctx, "openshell-gateway", "generate-certs", "--output-dir", tls()+".new", "--server-san", HostName, "--server-san", "127.0.0.1")
-		if err := errors.Join(err, os.Rename(tls()+".new", tls())); err != nil {
+		if _, err := e.command(ctx, "openshell-gateway", "generate-certs", "--output-dir", tls()+".new", "--server-san", HostName, "--server-san", "127.0.0.1"); err != nil {
+			return err
+		}
+		if err := os.Rename(tls()+".new", tls()); err != nil {
 			return err
 		}
 	}

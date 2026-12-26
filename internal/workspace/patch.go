@@ -30,7 +30,9 @@ func takeOut(ctx context.Context, e engine.Engine, guest, folder, commit string)
 			"--no-ext-diff", "--no-textconv", "--submodule=short", "--no-relative", "--unified=3",
 			"--src-prefix=a/", "--dst-prefix=b/", "--output=" + file, commit, "--"},
 	} {
-		said := &head{room: 2000}
+		// Far more than anybody is shown: a secret cut in half at its end could no
+		// longer be found and taken out.
+		said := &head{room: 64 << 10}
 		status, err := e.Exec(ctx, guest, engine.Command{Args: append([]string{"git", "-C", folder}, args...), Stderr: said})
 		if err != nil {
 			return nil, err

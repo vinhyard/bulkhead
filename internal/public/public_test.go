@@ -22,8 +22,8 @@ func TestNoPrivateAddressIsInTheRanges(t *testing.T) {
 	}
 	for _, text := range private {
 		address := netip.MustParseAddr(text)
-		if Is(address) {
-			t.Errorf("%s counts as public", text)
+		if ok, err := Is(address); ok || err != nil {
+			t.Errorf("%s counts as public: %t, error %v", text, ok, err)
 		}
 		if at := slices.IndexFunc(ranges, func(p netip.Prefix) bool { return p.Contains(address) }); at >= 0 {
 			t.Errorf("%s is in the range %s", text, ranges[at])
@@ -36,14 +36,17 @@ func TestNoPrivateAddressIsInTheRanges(t *testing.T) {
 	}
 	for _, a := range own {
 		address := netip.MustParsePrefix(a.String()).Addr()
+		if ok, err := Is(address); ok || err != nil {
+			t.Errorf("this computer's address %s counts as public: %t, error %v", address, ok, err)
+		}
 		if at := slices.IndexFunc(ranges, func(p netip.Prefix) bool { return p.Contains(address) }); at >= 0 {
 			t.Errorf("this computer's address %s is in the range %s", address, ranges[at])
 		}
 	}
 	for _, text := range []string{"1.1.1.1", "9.255.255.255", "11.0.0.0", "172.32.0.0", "192.169.0.0", "223.255.255.255", "2606:4700:4700::1111", "2a00:1450::1"} {
 		address := netip.MustParseAddr(text)
-		if !Is(address) {
-			t.Errorf("%s does not count as public", text)
+		if ok, err := Is(address); !ok || err != nil {
+			t.Errorf("%s counts as public: %t, error %v", text, ok, err)
 		}
 		if !slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Contains(address) }) {
 			t.Errorf("%s is in no range", text)

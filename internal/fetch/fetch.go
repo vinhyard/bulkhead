@@ -27,7 +27,11 @@ var client = &http.Client{
 		ForceAttemptHTTP2: true, TLSHandshakeTimeout: 20 * time.Second, ResponseHeaderTimeout: time.Minute,
 		DialContext: (&net.Dialer{Timeout: 20 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 			to, err := netip.ParseAddrPort(address)
-			if err == nil && !public.Is(to.Addr()) {
+			if err != nil {
+				return err
+			}
+			ok, err := public.Is(to.Addr())
+			if err == nil && !ok {
 				err = fmt.Errorf("%s is not a public address", to.Addr())
 			}
 			return err

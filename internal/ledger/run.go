@@ -45,8 +45,9 @@ const (
 	Running State = "running"
 	// Waiting means the guest waits for the owner's answer.
 	Waiting State = "waiting"
-	// Stopped means the run reached a limit or the owner stopped it. Its guest is
-	// shut down and kept, so the run can go on.
+	// Stopped means the run reached a limit, so the gateway takes none of its
+	// requests. It turns into Done once its patch is out and its guest is deleted,
+	// or into Interrupted if the daemon ends before that.
 	Stopped State = "stopped"
 	// Interrupted means the daemon or the guest crashed. The run cannot go on.
 	Interrupted State = "interrupted"

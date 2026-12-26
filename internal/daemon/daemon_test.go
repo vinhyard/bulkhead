@@ -44,6 +44,7 @@ type agent struct {
 	folder string
 	port   int
 	out    io.Writer
+	errors io.Writer
 }
 
 // says prints a line as Claude Code does while it works.
@@ -95,6 +96,8 @@ type site struct {
 	key     bool // an API key pays
 	// work is what Claude Code does in a guest.
 	work func(ctx context.Context, a agent) int
+	// git is the guest's Git.
+	git standin.Program
 	// wall is the fault of the guest's wall, or empty.
 	wall string
 	// withInterface has the engine give guests a network interface.
@@ -113,7 +116,7 @@ func newSite(t *testing.T) *site {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(state) })
-	s := &site{t: t, project: t.TempDir(), state: state, work: func(_ context.Context, a agent) int {
+	s := &site{t: t, project: t.TempDir(), state: state, git: workspacetest.GuestGit, work: func(_ context.Context, a agent) int {
 		t.Error("Claude Code was started")
 		return a.ends("")
 	}}
@@ -126,7 +129,7 @@ func newSite(t *testing.T) *site {
 
 func (s *site) programs() map[string]standin.Program {
 	return map[string]standin.Program{
-		"git": workspacetest.GuestGit,
+		"git": s.git,
 		// The wall check. Its last arguments are the Mac's name, the gateway's port
 		// and a port no guest may reach.
 		"python3": func(_ context.Context, g *standin.Guest, c engine.Command) int {
@@ -160,7 +163,7 @@ func (s *site) programs() map[string]standin.Program {
 				return 1
 			}
 			a := agent{args: c.Args, stdin: string(stdin), login: parts[0], token: parts[1], goal: parts[2],
-				folder: filepath.Join(g.Files.Name(), c.Args[4]), out: c.Stdout}
+				folder: filepath.Join(g.Files.Name(), c.Args[4]), out: c.Stdout, errors: c.Stderr}
 			fmt.Sscanf(c.Args[6], "http://"+standin.HostName+":%d", &a.port)
 			return s.work(ctx, a)
 		},
@@ -376,6 +379,47 @@ func TestNoTokenComesOut(t *testing.T) {
 		if !strings.Contains(text, "It is [removed] and [removed]") || strings.Contains(text, planToken) || strings.Contains(text, token) {
 			t.Errorf("%s holds a token, or not the rest: %s", where, text)
 		}
+	}
+}
+
+// Bug: text from the guest was cut to a length first and searched for tokens
+// afterwards, so half a token at the cut came out.
+func TestNoHalfATokenComesOut(t *testing.T) {
+	const part = 10 // how much of the token is on the kept side of the cut
+	for _, c := range []struct {
+		name string
+		work func(a agent) int
+		git  standin.Program
+	}{
+		{"news", func(a agent) int {
+			a.says(strings.Repeat("x", 300-part) + planToken)
+			return a.ends("")
+		}, workspacetest.GuestGit},
+		{"result", func(a agent) int { return a.ends(strings.Repeat("x", 64<<10-part) + planToken) }, workspacetest.GuestGit},
+		{"complaint of Claude Code", func(a agent) int {
+			io.WriteString(a.errors, planToken+strings.Repeat("x", 2000-part))
+			return 1
+		}, workspacetest.GuestGit},
+		{"complaint of git", func(a agent) int { return a.ends("") }, func(_ context.Context, _ *standin.Guest, c engine.Command) int {
+			io.WriteString(c.Stderr, strings.Repeat("x", 2000-part)+planToken)
+			return 1
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newSite(t)
+			s.work, s.git = func(_ context.Context, a agent) int { return c.work(a) }, c.git
+			s.start()
+			_, said := s.bulkhead(t.Context(), "run", s.project, "Find a token")
+			record := s.over(ledger.Done)
+			for where, text := range map[string]string{"the screen": said, "the record": record.Result + record.Problem} {
+				if strings.Contains(text, planToken[:part]) || strings.Contains(text, planToken[len(planToken)-part:]) {
+					t.Errorf("%s holds a part of the token", where)
+				}
+			}
+			if !strings.Contains(said, "xxxx") {
+				t.Errorf("the rest of the text is missing: %q", said)
+			}
+		})
 	}
 }
 

@@ -73,7 +73,7 @@ func (j *job) steps(ctx context.Context) (ending, error) {
 		if ctx.Err() != nil || errors.Is(err, engine.ErrNotRunning) {
 			return ending{}, err
 		}
-		ended.problem = strings.TrimPrefix(ended.problem+"; there is no patch: "+j.clean(err.Error()), "; ")
+		ended.problem = strings.TrimPrefix(ended.problem+"; there is no patch: "+first(j.clean(err.Error()), shown), "; ")
 	}
 	return ended, nil
 }
@@ -86,7 +86,8 @@ func (j *job) secrets() []string {
 	return []string{j.token, j.PlanToken}
 }
 
-// clean makes text from the guest safe to keep and to show.
+// clean makes text from the guest safe to keep and to show. Cut text only
+// afterwards: it does not know half a secret.
 func (j *job) clean(text string) string {
 	for _, secret := range j.secrets() {
 		text = strings.ReplaceAll(text, secret, "[removed]")
@@ -112,10 +113,11 @@ func (j *job) work(ctx context.Context) (ending, error) {
 	defer end()
 	status, err := j.Engine.Exec(working, j.record.Guest, engine.Command{Args: args,
 		Stdin: strings.NewReader(login + "\n" + j.token + "\n" + j.record.Goal), Stdout: news, Stderr: &said})
-	ended := ending{result: j.clean(news.last.Result)}
-	if err != nil && working.Err() != nil && ctx.Err() == nil {
+	ended := ending{result: first(j.clean(news.last.Result), 64<<10)}
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 		ended.problem = fmt.Sprintf("it was stopped at its %s", j.record.Limits.Time)
-		return ended, nil
+		// The guest was stopped with the command, and its patch is still in it.
+		return ended, j.Engine.Start(ctx, j.record.Guest)
 	}
 	if err != nil {
 		return ending{}, err
@@ -128,7 +130,7 @@ func (j *job) work(ctx context.Context) (ending, error) {
 	case record.State == ledger.Stopped:
 		ended.problem = "it was stopped at a limit"
 	case news.last.Type == "":
-		ended.problem = fmt.Sprintf("Claude Code ended with status %d and no result: %s", status, j.clean(string(said)))
+		ended.problem = fmt.Sprintf("Claude Code ended with status %d and no result: %s", status, last(j.clean(string(said)), shown))
 	case status != 0 || news.last.IsError:
 		ended.problem = fmt.Sprintf("Claude Code failed with status %d", status)
 	}
@@ -191,7 +193,6 @@ func (r *reader) read(line []byte) {
 	}
 	switch m.Type {
 	case "result":
-		m.Result = m.Result[:min(len(m.Result), 64<<10)]
 		r.last = m
 	case "assistant":
 		for _, c := range m.Message.Content {
@@ -209,17 +210,30 @@ func (r *reader) read(line []byte) {
 func (r *reader) tell(text string) {
 	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
 	if line != "" {
-		r.say(r.clean(line[:min(len(line), 300)]))
+		r.say(first(r.clean(line), 300))
 	}
 }
 
-// tail keeps the last bytes written to it.
+// shown is how much of a complaint from the guest the owner sees.
+const shown = 2000
+
+// tail keeps the last bytes written to it: far more than is shown, so that a
+// secret cut in half at their start is never shown.
 type tail []byte
 
 func (t *tail) Write(p []byte) (int, error) {
 	all := append(*t, p...)
-	*t = append(tail(nil), all[max(0, len(all)-2000):]...)
+	*t = append(tail(nil), all[max(0, len(all)-64<<10):]...)
 	return len(p), nil
+}
+
+// first and last cut text without leaving half a character.
+func first(text string, most int) string {
+	return strings.ToValidUTF8(text[:min(len(text), most)], "")
+}
+
+func last(text string, most int) string {
+	return strings.ToValidUTF8(text[max(0, len(text)-most):], "")
 }
 
 // errForwarding says why no guest with a network interface may run.

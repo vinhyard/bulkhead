@@ -179,7 +179,7 @@ class Check:
     def engine(self):
         done = subprocess.run([self.bin + "/guestcheck", "engine", self.state, self.checks.image], stderr=subprocess.PIPE, text=True)
         self.result(done.returncode == 0 and not self.processes(), "OpenShell keeps every rule of the engine interface",
-                    done.stderr.strip() or "among them 4 MiB of input and no more, commands cut off by stop and delete, "
+                    done.stderr.strip() or "among them 4 MiB of input and no more, commands cut off by their context, by stop and by delete, "
                     "and guests known after a restart")
 
     def private(self):
@@ -262,6 +262,13 @@ class Check:
         self.result(status == 1 and "carries a token of the guest" in said and self.plan not in said + json.dumps(record) and
                     not os.path.exists("%s/patches/%s.patch" % (self.state, record["id"])),
                     "a patch with the token is refused", said.strip().splitlines()[-1])
+
+        # The other process has left the job's session, as a server started by a
+        # job does.
+        status, said = self.goal("CMD<<echo half > half.txt; setsid sleep 110 & sleep 110>>", "-minutes", "0.5")
+        _, files = self.land(said) if "is over" in said else ("", {})
+        self.result(status == 1 and "it was stopped at its 30s" in said and files.get("half.txt") == "half\n" and not self.guests(),
+                    "a run stopped at its minutes keeps its patch", said.strip().splitlines()[-1])
 
         job = self.working()
         live = len(self.guests())

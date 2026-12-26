@@ -71,6 +71,7 @@ Check 7 runs the real daemon and command line with a stand-in model. It passes w
 - with a plan's token, that is the only credential in the guest, and it is in no file
   there; on the Mac it is in no file of Bulkhead or OpenShell and on no command line;
 - a patch with the token is refused;
+- a run at its minutes ends, and what it did until then comes back;
 - no guest is left after an interrupt and after a killed daemon;
 - a run is refused when a guest reaches another port, when OpenShell reports another
   driver or an endpoint on `audit`, and when a tool has another checksum;

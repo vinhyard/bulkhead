@@ -82,6 +82,11 @@ type Engine interface {
 
 	// Exec runs one command in a running guest and waits for it. A command that
 	// ends with a non-zero status is not an error.
+	//
+	// If ctx ends first, the guest is stopped as by Stop, and Exec then fails with
+	// ctx's error: only that surely ends a command and all it started. Start
+	// brings the guest back with its files. An Exec that could not stop the guest
+	// fails with another error.
 	Exec(ctx context.Context, name string, command Command) (status int, err error)
 
 	// CopyIn puts a file or folder from the Mac at guestPath, which must not
