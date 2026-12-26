@@ -32,7 +32,7 @@ func takeOut(ctx context.Context, e engine.Engine, guest, folder, commit string)
 	} {
 		// Far more than anybody is shown: a secret cut in half at its end could no
 		// longer be found and taken out.
-		said := &head{room: 64 << 10}
+		said := &engine.Head{Room: 64 << 10}
 		status, err := e.Exec(ctx, guest, engine.Command{Args: append([]string{"git", "-C", folder}, args...), Stderr: said})
 		if err != nil {
 			return nil, err
@@ -47,18 +47,6 @@ func takeOut(ctx context.Context, e engine.Engine, guest, folder, commit string)
 		return nil, refuse("it is over %d bytes: %w", MaxPatch, err)
 	}
 	return patch.Bytes(), err
-}
-
-// head keeps the first bytes written to it.
-type head struct {
-	bytes.Buffer
-	room int
-}
-
-func (h *head) Write(p []byte) (int, error) {
-	n := min(len(p), h.room-h.Len())
-	h.Buffer.Write(p[:n])
-	return len(p), nil
 }
 
 // checked is a patch that kept every rule, applied to a scratch copy of the

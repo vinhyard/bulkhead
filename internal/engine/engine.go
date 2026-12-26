@@ -161,6 +161,23 @@ type Command struct {
 	Stdout, Stderr io.Writer
 }
 
+// Head is a writer for what a guest says: it keeps the first Room bytes and drops
+// the rest, so that no guest can fill the Mac's memory. It holds its bytes in a
+// field and not in an embedded buffer, whose ReadFrom and WriteString would let
+// io.Copy go around Write.
+type Head struct {
+	Room int
+	kept []byte
+}
+
+func (h *Head) Write(p []byte) (int, error) {
+	h.kept = append(h.kept, p[:min(len(p), h.Room-len(h.kept))]...)
+	return len(p), nil
+}
+
+// Bytes returns what was kept.
+func (h *Head) Bytes() []byte { return h.kept }
+
 // Input reads all of c's input, so that an engine can refuse too much of it
 // before the command starts.
 func (c Command) Input() ([]byte, error) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -42,6 +43,7 @@ type bench struct {
 	copy    string // the guest's folder, as seen from outside
 	run     ledger.Run
 	patch   func() []byte // what the guest hands back; nil for its real changes
+	says    string        // the guest's Git only says this and fails; empty for a real one
 }
 
 func newBench(t *testing.T) *bench {
@@ -91,6 +93,10 @@ func newBench(t *testing.T) *bench {
 
 // guestGit is the guest's Git, or writes the patch a hostile guest made up.
 func (b *bench) guestGit(ctx context.Context, g *standin.Guest, c engine.Command) int {
+	if b.says != "" {
+		io.WriteString(c.Stderr, b.says)
+		return 1
+	}
 	for _, arg := range c.Args {
 		if out, ok := strings.CutPrefix(arg, "--output="); ok && b.patch != nil {
 			if g.Files.WriteFile(strings.TrimPrefix(out, "/"), b.patch(), 0o644) != nil {
@@ -465,5 +471,20 @@ func TestAPatchWithATokenIsRefused(t *testing.T) {
 				t.Errorf("the refused patch was kept: %v", err)
 			}
 		})
+	}
+}
+
+// Bug: a limit on what the guest's Git may say did not hold, so a hostile guest
+// could fill the Mac's memory.
+func TestALongComplaintOfTheGuestIsCut(t *testing.T) {
+	b := newBench(t)
+	b.start(t, b.project)
+	b.says = strings.Repeat("no ", 1<<20)
+	err := b.collect(t)
+	if err == nil || !strings.Contains(err.Error(), "no no no") {
+		t.Fatalf("got %.200v, want an error with what the guest said", err)
+	}
+	if got := len(err.Error()); got > 100_000 {
+		t.Errorf("the error keeps %d bytes of the guest's 3 MiB", got)
 	}
 }

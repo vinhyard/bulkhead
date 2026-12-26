@@ -163,11 +163,11 @@ func Install(ctx context.Context, e engine.Engine, guest string, all []Tool, cac
 		if err := e.CopyIn(ctx, guest, filepath.Join(cache, t.SHA256), in); err != nil {
 			return fmt.Errorf("tool %s: %w", t.Name, err)
 		}
-		var said bytes.Buffer
+		said := &engine.Head{Room: 64 << 10}
 		args := append([]string{"/bin/sh", "-c", install, "sh", in, folder + "/" + t.Name, t.kind(), folder + "/bin"}, t.programs()...)
-		status, err := e.Exec(ctx, guest, engine.Command{Args: args, Stdout: io.Discard, Stderr: &said})
+		status, err := e.Exec(ctx, guest, engine.Command{Args: args, Stdout: io.Discard, Stderr: said})
 		if err == nil && status != 0 {
-			err = fmt.Errorf("cannot unpack it: %.300q", said.String())
+			err = fmt.Errorf("cannot unpack it: %.300q", said.Bytes())
 		}
 		if err != nil {
 			return fmt.Errorf("tool %s: %w", t.Name, err)
