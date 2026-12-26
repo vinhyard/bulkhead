@@ -5,8 +5,7 @@ agent can reach only what its run allows, and only a patch comes back out. It is
 one Go program: a daemon that owns the runs, and a command line that talks to it.
 
 One run at a time works: a goal goes in, a patch comes back, and you can list, watch,
-stop and resume runs. Still missing are websites a run may reach and questions to you
-during a run.
+stop and resume runs. Still missing are questions to you during a run.
 
 ## Run something
 
@@ -34,9 +33,64 @@ Interrupting it stops the run, as `kill` does.
 | `-proof ci,studio,mac` | what Claude Code says; see "Proof" |
 | `-model` | `claude-opus-5-6` |
 | `-commit` | `HEAD` |
+| `-profile` | `sealed`; see "What a run may reach" |
+| `-allow` | nothing approved |
 
 Every command takes `-state FOLDER`, the folder for records, logs and downloads. It
 is `~/.bulkhead` otherwise.
+
+## What a run may reach
+
+Each run has a profile. Whatever it does not name is refused.
+
+| Profile | The model | Reading websites | Acting on websites |
+| --- | --- | --- | --- |
+| `sealed` | yes | no | no |
+| `fetch` | yes | those on the allowlist | no |
+| `attended` | yes | those, and each you approve for the run | only what you approve for the run |
+
+```sh
+./bulkhead run -profile fetch ~/code/game "Move to the newest version of the parser"
+./bulkhead run -profile attended -allow "POST api.example.com/v1/issues" ~/code/game "..."
+./bulkhead profile RUN sealed     # change a run that is going on
+```
+
+**Reading** is a GET or HEAD request without a body, over HTTPS on port 443.
+**Acting** is a POST, PUT, PATCH or DELETE on one exact path. Approving an action also
+lets the run read that site. An approval ends with its run, and no profile allows
+everything.
+
+**Three things together make an attack**: words from strangers, such as a web page;
+data of yours, which every run holds; and a way to act outside. Bulkhead refuses to
+start a run with all three unless it is `attended`, where you approved each act.
+
+**A run may give up reach, but not gain any.** The guest can ask the gateway for a
+narrower profile. Only `bulkhead profile`, on the Mac, widens one. That command
+replaces what was approved before.
+
+**The allowlist** is the file `allowlist` in the state folder, one name on each line,
+at most 32 with what you approve. Without it, `fetch` reads the Python, npm and Rust
+package registries, the Python manual and MDN. Go's module proxy is not among them: it
+asks other sites for a module on behalf of whoever names one, which carries words out.
+A subdomain is a name of its own. A run keeps the list it started with: a change of the
+file counts for the next run, or once you use `bulkhead profile` or `bulkhead resume` on
+this one.
+
+**The wall is outside the guest.** OpenShell opens each connection on the Mac and
+refuses what the rules do not allow. It then asks Bulkhead about the rest, which
+refuses a GET with a body and logs the request before it leaves. If Bulkhead does not
+answer, or cannot log it, the request does not go out. A site whose TLS cannot be
+opened, such as one that pins its certificate, cannot be used.
+
+What this does not promise:
+
+- **A run on `fetch` or `attended` can still carry a little data out.** The address
+  and headers of a GET can hold words, and an allowed site sees them. With a plan's
+  token in the guest, that can be the token. The log shows addresses, not headers. Use `sealed`
+  when nothing may leave.
+- An allowed site can hold a stranger's words, and a package can hold hostile code.
+  Either may take the guest over. What it can then do is what the profile allows.
+- An approved action may send anything you approved it for, including your project.
 
 ## Watch, stop and resume runs
 
@@ -44,7 +98,7 @@ is `~/.bulkhead` otherwise.
 | --- | --- |
 | `bulkhead ps` | lists the live runs and the 20 newest that are over; `-all` lists all |
 | `bulkhead top` | shows the live runs, what the working one does and the day's spending, every two seconds |
-| `bulkhead log RUN` | shows what the run did and what each request cost |
+| `bulkhead log RUN` | shows what the run did, the web requests it made and what each model request cost |
 | `bulkhead kill RUN` | stops a run at work; ends a stopped one for good |
 | `bulkhead resume RUN` | has a stopped run go on; `-dollars`, `-steps` and `-minutes` set new limits |
 
@@ -62,8 +116,8 @@ starts that guest again, and Claude Code goes on with the same conversation in t
 files. What was finished is not done or charged again, but the model reads the
 conversation so far again, as with every request. A run that stopped at its own dollars,
 steps or minutes needs a higher limit first. Limits count from the run's first start, so
-a run that spent $2 of $2 goes on with `-dollars 4` and can spend $2 more. After 24 hours
-the guest is deleted, and what the run did until it stopped stays as its patch.
+a run that spent $2 of $2 goes on with `-dollars 4` and can spend $2 more. It keeps its
+profile and what you approved. After 24 hours the guest is deleted, and what the run did until it stopped stays as its patch.
 
 **A crash ends a run.** If the daemon or the guest dies while a run is at work, nobody
 knows what state its files are in. The next daemon marks the run interrupted and deletes
@@ -79,7 +133,8 @@ A guest is one VM. An engine creates guests and holds them in. The engine is
 | The VM | OpenShell |
 | The web allowlist, default deny | OpenShell |
 | Opening TLS to check a request's method | OpenShell |
-| The connection log | OpenShell |
+| The connection log | OpenShell; Bulkhead copies its refusals into its own log |
+| Which websites and requests a run may have | Bulkhead, in rules that OpenShell enforces |
 | The model gateway: run tokens, spending limits, log of prompts and replies | Bulkhead |
 | Copying a project in and bringing only a patch out | Bulkhead |
 | Runs, approvals and the guest's tools | Bulkhead |
@@ -138,7 +193,7 @@ network the Mac joins later counts only from the next guest on.
 
 ### A project's own tools
 
-A guest cannot download anything, so a project lists the tools its checks need in
+Most guests cannot download anything, so a project lists the tools its checks need in
 `.bulkhead/tools.json`, and commits that file:
 
 ```json
@@ -174,8 +229,9 @@ file, and not in OpenShell's credential store.
 Know what that means:
 
 - A guest that was taken over, by a hostile file in the project for example, can read
-  it. A sealed guest reaches no address to send it to, and Bulkhead refuses a patch
-  or removes text that holds it.
+  it. A sealed guest reaches no address to send it to. One on `fetch` or `attended` could
+  put it in a request to an allowed site. Bulkhead refuses a patch or removes text that
+  holds it.
 - It can still get out in a form nobody recognizes, such as base64 in a patch you
   merge and publish. Read the review.
 - Whoever has the token can use your plan's allowance from any computer until it ends.
@@ -250,11 +306,12 @@ bulkhead proof RUN ci failed < output.txt
 The last one starts a new run. Its guest starts from the failed patch, and Claude Code
 gets the first goal and the last 32 KB of the output. The new run has the first one's
 limits, and its patch needs all the proof the first one did, because it holds both
-changes. **Read the review before you give a patch to hosted checks**: they run its code.
+changes. It is `sealed`, whatever the first one could reach. **Read the review before
+you give a patch to hosted checks**: they run its code.
 
 ## The model gateway
 
-The gateway is the one address a guest can reach: a proxy on the Mac between
+The gateway is the one address every guest can reach: a proxy on the Mac between
 Claude Code and the model. Every engine uses the same one. OpenShell's own request
 filter is not enough, because it never sees credential headers and cannot send
 Bulkhead's refusal.
@@ -263,8 +320,8 @@ Bulkhead's refusal.
 `internal/gateway/price.go`, with replies up to 32,000 tokens. The model can itself
 carry data out, so the gateway also refuses tools that run on Anthropic's side, MCP
 servers, images and documents named by address, file IDs, unknown fields that could
-hold an address, and any credential but the registered one. A run's profile can open
-the first four, one by one. Text for the model may hold addresses.
+hold an address, and any credential but the registered one. No network profile opens any
+of them yet. Text for the model may hold addresses.
 
 **It knows each run by a secret token**, which it strips. Tokens are kept in memory
 only, so after a restart every old one is refused.
@@ -302,17 +359,32 @@ What the limit does not promise:
   is priced as if there were no cache. The day's limit can be passed the same way,
   once by each run. Without counting on the cache, long jobs stopped at about half
   their limit.
-- A run whose profile opens one of the four can pass its limit, because nobody can
-  know the size of a fetched page beforehand.
 - A reply that is under way is not cut off when the minutes run out.
 
-**It logs every request and reply** under the state folder, with credentials and run
+**It logs every request and reply**, and what guests do on the web, under the state folder, with credentials and run
 tokens removed. Each line holds the hash of the line before, so a changed, moved or
 missing line shows. Lines cut from the end show only against a copy of the last hash,
 which `bulkhead verify-log` prints. The log survives the program being killed, but its last
 lines may not survive a power cut. A request that was open then is charged in full.
 Credentials are also removed from names a guest chose, such as a model's or a
 field's. One that a guest writes in another form, such as base64, is not recognized.
+
+For the web, each allowed or refused request is a line with its host, method and path:
+
+- An allowed request is logged with its query before it leaves, or it does not leave.
+- A refusal is copied from OpenShell's logs, a moment later. A connection that was
+  refused has no method or path, because none was sent. For a few malformed requests,
+  such as one that names another site inside, OpenShell gives no path. For UDP and
+  ping it does not say where they were headed.
+- **A guest that floods the network can keep some refusals out of the log.** OpenShell
+  drops lines when it has over 1,024 waiting, and no setting changes that. In a
+  check, 40 programs made requests at the same time. Of 400 requests the log had each
+  refusal; of 1,600 it missed 9, and 11 the next time. They were refused all the same,
+  and an allowed request is never missing.
+- After 10,000 of these lines the run is stopped, so that no guest fills the disk. Its
+  patch is kept, unless the guest still makes requests while Bulkhead collects it, and
+  `resume` gives it 10,000 more.
+- A change of profile is a line too, with who asked for it.
 
 ## Layout
 
@@ -335,7 +407,8 @@ field's. One that a guest writes in another form, such as base64, is not recogni
 | `internal/gateway` | the model gateway: checks, prices, limits and log |
 | `internal/gateway/modeltest` | a stand-in model, for tests and the VM checks |
 | `internal/workspace/workspacetest` | Git for tests, and for a stand-in guest |
-| `internal/policy`, `broker` | what each will do; no code yet |
+| `internal/policy` | the three profiles, and the limits each stands for |
+| `internal/broker` | what it will do; no code yet |
 | `vmcheck` | checks on real VMs, run by hand |
 
 ### Adding an engine

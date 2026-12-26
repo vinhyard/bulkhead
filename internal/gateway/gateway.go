@@ -29,7 +29,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/policy"
 )
 
 // Anthropic is the address of the real model.
@@ -65,6 +67,8 @@ type Config struct {
 	Day ledger.MicroUSD
 	// Now is the clock, time.Now unless a test sets another.
 	Now func() time.Time
+	// Narrow puts a run on a profile that allows less, because its guest asked.
+	Narrow func(ctx context.Context, run string, to policy.Profile) error
 }
 
 // Gateway is the proxy. It is an http.Handler.
@@ -347,6 +351,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		return
 	}
 	defer g.budget.leave(r)
+	if q.Method == http.MethodPost && q.URL.Path == ProfilePath && g.config.Narrow != nil {
+		g.narrow(w, q, r)
+		return
+	}
 	if q.Method != http.MethodPost || q.URL.Path != "/v1/messages" || q.URL.RawQuery != "" && q.URL.RawQuery != "beta=true" {
 		g.refuse(w, q, r, refuse("only POST /v1/messages is allowed"), nil)
 		return
@@ -398,6 +406,51 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		return
 	}
 	g.forward(w, q, r, c, h, header, body, arrived)
+}
+
+// ProfilePath is where a guest posts profile=sealed to give up reach.
+const ProfilePath = "/bulkhead/profile"
+
+func (g *Gateway) narrow(w http.ResponseWriter, q *http.Request, r *run) {
+	q.Body = http.MaxBytesReader(w, q.Body, 1000)
+	to := q.PostFormValue("profile")
+	if err := g.config.Narrow(q.Context(), r.id, policy.Profile(to)); err != nil {
+		g.refuse(w, q, r, err, nil)
+		return
+	}
+	fmt.Fprintf(w, "Bulkhead: this run is now on the profile %s\n", to)
+}
+
+// Changed logs what a run may reach from now on, and who asked for it.
+func (g *Gateway) Changed(run string, rules policy.Rules, reason string) error {
+	_, err := g.write(Entry{Time: g.budget.now(), Kind: Profile, Run: run, Rules: &rules, Reason: reason})
+	return err
+}
+
+// maxAddress is longer than any address a website takes.
+const maxAddress = 8 << 10
+
+// Saw logs what a run's guest did on the network past this gateway. A request
+// that may go out must not do so if Saw fails.
+func (g *Gateway) Saw(run string, t engine.Traffic) error {
+	e := Entry{Time: t.Time, Kind: Web, Run: run, Method: t.Method, Host: t.Host, Port: t.Port, Path: t.Path, Reason: t.Refused}
+	long := len(t.Path) > maxAddress
+	if long {
+		e.Path, e.Reason = strings.ToValidUTF8(t.Path[:maxAddress], ""), "the address is too long to log"
+	}
+	if e.Reason != "" {
+		e.Kind = WebRefused
+	}
+	_, err := g.write(e)
+	if err == nil && long {
+		err = errors.New(e.Reason)
+	}
+	return err
+}
+
+// Ended logs that a run was stopped for a reason that is not one of its limits.
+func (g *Gateway) Ended(run, reason string) {
+	g.write(Entry{Time: g.budget.now(), Kind: Stopped, Run: run, Reason: reason})
 }
 
 // forward sends an accepted request to the model, and settles what it held on
@@ -664,7 +717,7 @@ func (g *Gateway) entry(q *http.Request, r *run, kind Kind, body []byte) (Entry,
 // write logs an entry. Everything in it that the guest could have chosen is
 // cleared of secrets here and nowhere else, so that no field is forgotten.
 func (g *Gateway) write(e Entry) (int64, error) {
-	e.Reason, e.Method, e.Path = g.shown(e.Reason), g.shown(e.Method), g.hide(e.Path)
+	e.Reason, e.Method, e.Host, e.Path = g.shown(e.Reason), g.shown(e.Method), g.shown(e.Host), g.hide(e.Path)
 	header := map[string]string{}
 	for name, value := range e.Header {
 		// A header's name does not arrive in the case it was sent in.

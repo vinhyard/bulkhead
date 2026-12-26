@@ -41,6 +41,12 @@ var programs = map[string]standin.Program{
 		return 0
 	},
 	"false": func(context.Context, *standin.Guest, engine.Command) int { return 1 },
+	"request": func(_ context.Context, g *standin.Guest, c engine.Command) int {
+		if g.Allowed(c.Args[1], c.Args[2], 443, c.Args[3], c.Args[4] != "") {
+			return 0
+		}
+		return 1
+	},
 }
 
 var spec = engine.Spec{Name: "guest", Image: "none", Main: []string{"sleep", "infinity"}, CPUs: 2, MemoryMiB: 2048}
@@ -52,7 +58,9 @@ func open(_ context.Context, o engine.Options) (engine.Engine, error) {
 // Goal: a stand-in engine, so everything above the engine runs without a VM. It
 // is only useful for that if it keeps the rules real engines keep.
 func TestStandInKeepsTheEngineRules(t *testing.T) {
-	subject := enginetest.Subject{Open: open, Options: engine.Options{StateDir: t.TempDir()}, Spec: spec, Folder: "/sandbox"}
+	subject := enginetest.Subject{Open: open, Options: engine.Options{StateDir: t.TempDir()}, Spec: spec, Folder: "/sandbox",
+		Site: "docs.example.com", OtherSite: "example.org",
+		Request: func(method, host, path, body string) []string { return []string{"request", method, host, path, body} }}
 	if err := enginetest.Check(t.Context(), subject, t.TempDir()); err != nil {
 		t.Error(err)
 	}
@@ -76,7 +84,7 @@ func TestGuestReachesOnlyWhatItsLimitsAllow(t *testing.T) {
 	e, err := standin.New(engine.Options{StateDir: t.TempDir()}, map[string]standin.Program{
 		"try": func(_ context.Context, g *standin.Guest, _ engine.Command) int {
 			for _, r := range all {
-				reached[r] = g.Allowed(r.method, r.host, r.port)
+				reached[r] = g.Allowed(r.method, r.host, r.port, "/", false)
 			}
 			return 0
 		},
@@ -87,16 +95,16 @@ func TestGuestReachesOnlyWhatItsLimitsAllow(t *testing.T) {
 	if err := e.Create(t.Context(), spec); err != nil {
 		t.Fatal(err)
 	}
-	docs := func(a engine.Access) []engine.Endpoint {
-		return []engine.Endpoint{{Host: "docs.example.com", Port: 443, Access: a}}
+	docs := func(actions ...engine.Action) []engine.Endpoint {
+		return []engine.Endpoint{{Host: "docs.example.com", Port: 443, Actions: actions}}
 	}
 	for _, step := range []struct {
 		name    string
 		network engine.Network
 		allowed map[request]bool
 	}{
-		{"read-only site", engine.Network{GatewayPort: 18080, Allow: docs(engine.ReadOnly)}, map[request]bool{gateway: true, read: true}},
-		{"full site, no gateway", engine.Network{Allow: docs(engine.Full)}, map[request]bool{read: true, send: true}},
+		{"a site", engine.Network{GatewayPort: 18080, Allow: docs()}, map[request]bool{gateway: true, read: true}},
+		{"a site and an action, no gateway", engine.Network{Allow: docs(engine.Action{Method: "POST", Path: "/"})}, map[request]bool{read: true, send: true}},
 		{"nothing", engine.Network{}, nil},
 	} {
 		if err := e.SetNetwork(t.Context(), spec.Name, step.network); err != nil {
@@ -120,8 +128,8 @@ func TestAReopenedStandInKnowsItsGuests(t *testing.T) {
 	var gateway, otherPort bool
 	programs := map[string]standin.Program{
 		"try": func(_ context.Context, g *standin.Guest, _ engine.Command) int {
-			gateway = g.Allowed("POST", standin.HostName, 18080)
-			otherPort = g.Allowed("POST", standin.HostName, 22)
+			gateway = g.Allowed("POST", standin.HostName, 18080, "/", true)
+			otherPort = g.Allowed("POST", standin.HostName, 22, "/", true)
 			return 0
 		},
 	}
@@ -177,9 +185,9 @@ func TestAStoppedGuestReachesNothing(t *testing.T) {
 	after := true
 	e, err := standin.New(engine.Options{StateDir: t.TempDir()}, map[string]standin.Program{
 		"agent": func(ctx context.Context, g *standin.Guest, _ engine.Command) int {
-			started <- g.Allowed("POST", standin.HostName, 18080)
+			started <- g.Allowed("POST", standin.HostName, 18080, "/", true)
 			<-ctx.Done()
-			after = g.Allowed("POST", standin.HostName, 18080)
+			after = g.Allowed("POST", standin.HostName, 18080, "/", true)
 			return 0
 		},
 	})

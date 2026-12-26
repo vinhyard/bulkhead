@@ -24,23 +24,33 @@ func (e *Engine) HostName() string { return HostName }
 // the Mac forwards between networks can come from it.
 func (e *Engine) HasInterface() bool { return false }
 
-// phases returns every guest with its phase, a word of OpenShell's.
-func (e *Engine) phases(ctx context.Context) (map[string]string, error) {
+// listed is a guest as OpenShell lists it. Phase is a word of OpenShell's.
+type listed struct{ ID, Name, Phase string }
+
+func (e *Engine) guests(ctx context.Context) (map[string]listed, error) {
 	out, err := e.command(ctx, "openshell", "sandbox", "list", "--page-size", "1000", "-o", "json")
 	if err != nil {
 		return nil, err
 	}
-	var listed struct {
-		Sandboxes []struct{ Name, Phase string }
-	}
-	if err := json.Unmarshal(out, &listed); err != nil {
+	var answer struct{ Sandboxes []listed }
+	if err := json.Unmarshal(out, &answer); err != nil {
 		return nil, fmt.Errorf("list guests: %w", err)
 	}
-	phases := map[string]string{}
-	for _, s := range listed.Sandboxes {
-		phases[s.Name] = s.Phase
+	guests := map[string]listed{}
+	for _, s := range answer.Sandboxes {
+		guests[s.Name] = s
 	}
-	return phases, nil
+	return guests, nil
+}
+
+// phases returns every guest's phase.
+func (e *Engine) phases(ctx context.Context) (map[string]string, error) {
+	guests, err := e.guests(ctx)
+	phases := map[string]string{}
+	for name, guest := range guests {
+		phases[name] = guest.Phase
+	}
+	return phases, err
 }
 
 // off reports whether a guest in this phase has no VM. Any phase not known here
@@ -128,7 +138,7 @@ func (e *Engine) Create(ctx context.Context, spec engine.Spec) (err error) {
 	if _, err := e.command(ctx, "openshell", append(args, spec.Main...)...); err != nil {
 		return err
 	}
-	if err := e.enforced(ctx, spec.Name, &limits); err != nil {
+	if err := errors.Join(e.watchGuest(ctx, spec.Name), e.enforced(ctx, spec.Name, &limits)); err != nil {
 		return err
 	}
 	return e.ready(ctx, spec.Name)
@@ -168,8 +178,16 @@ func (e *Engine) Start(ctx context.Context, name string) error {
 	if err := errors.Join(free(phases), e.preflight(ctx), e.enforced(ctx, name, nil)); err != nil {
 		return err
 	}
+	// If its VM ended by itself, its logs are still being followed.
+	e.unwatchGuest(name)
+	if err := e.forget(ctx, name); err != nil {
+		return err
+	}
 	if _, err := e.command(ctx, "openshell", "sandbox", "start", name); err != nil {
 		return err
+	}
+	if err := e.watchGuest(ctx, name); err != nil {
+		return errors.Join(err, e.stop(context.WithoutCancel(ctx), name))
 	}
 	return e.ready(ctx, name)
 }
@@ -318,13 +336,18 @@ func (e *Engine) Stop(ctx context.Context, name string) error {
 
 func (e *Engine) stop(ctx context.Context, name string) error {
 	phase, err := e.find(ctx, name, false)
-	if err != nil || off(phase) {
+	if err != nil {
 		return err
 	}
-	e.save(ctx, name)
-	e.halting(name)
-	_, err = e.command(ctx, "openshell", "sandbox", "stop", name)
-	return err
+	if !off(phase) {
+		e.save(ctx, name)
+		e.halting(name)
+		if _, err := e.command(ctx, "openshell", "sandbox", "stop", name); err != nil {
+			return err
+		}
+	}
+	e.unwatchGuest(name)
+	return nil
 }
 
 // saving is how long a guest may take to write its files to its disk.
@@ -359,6 +382,7 @@ func (e *Engine) remove(ctx context.Context, name string) error {
 			return err
 		}
 		if _, err := e.find(ctx, name, false); errors.Is(err, engine.ErrNotFound) {
+			e.unwatchGuest(name)
 			return nil
 		} else if err != nil {
 			return err
@@ -378,6 +402,15 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	err := e.limit(ctx, name, network)
+	if err == nil || errors.Is(err, engine.ErrNotFound) {
+		return err
+	}
+	return errors.Join(err, e.stop(context.WithoutCancel(ctx), name))
+}
+
+// limit gives a guest other limits. If it fails, either may be in force.
+func (e *Engine) limit(ctx context.Context, name string, network engine.Network) error {
 	phase, err := e.find(ctx, name, false)
 	if err != nil {
 		return err
@@ -391,14 +424,10 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 	if !off(phase) {
 		args = append(args, "--wait")
 	}
-	if _, err = e.command(ctx, "openshell", args...); err == nil {
-		err = e.enforced(ctx, name, &limits)
+	if _, err := e.command(ctx, "openshell", args...); err != nil {
+		return err
 	}
-	if err != nil {
-		// Nobody knows which limits hold now, so the guest must not go on.
-		return errors.Join(err, e.stop(context.WithoutCancel(ctx), name))
-	}
-	return nil
+	return e.enforced(ctx, name, &limits)
 }
 
 // Close implements engine.Engine.
@@ -414,7 +443,12 @@ func (e *Engine) Close() error {
 			errs = append(errs, e.stop(ctx, name))
 		}
 	}
-	return errors.Join(append(errs, e.end())...)
+	errs = append(errs, e.end())
+	// Also of guests whose VM ended by itself, which nobody stopped.
+	for name := range e.followers {
+		e.unwatchGuest(name)
+	}
+	return errors.Join(errs...)
 }
 
 var _ engine.Engine = (*Engine)(nil)

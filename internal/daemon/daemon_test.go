@@ -44,6 +44,7 @@ type agent struct {
 	session string
 	// folder is the project's, as seen from outside the guest.
 	folder string
+	guest  *standin.Guest
 	port   int
 	out    io.Writer
 	errors io.Writer
@@ -91,6 +92,24 @@ func (a agent) asksFor(t *testing.T, tokens int) int {
 	}
 	defer r.Body.Close()
 	io.Copy(io.Discard, r.Body)
+	return r.StatusCode
+}
+
+// narrows asks the gateway for another profile, and returns its status.
+func (a agent) narrows(t *testing.T, to string) int {
+	q, err := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d%s", a.port, gateway.ProfilePath), strings.NewReader("profile="+to))
+	if err != nil {
+		t.Error(err)
+		return 0
+	}
+	q.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	q.Header.Set(gateway.TokenHeader, a.token)
+	r, err := http.DefaultClient.Do(q)
+	if err != nil {
+		t.Error(err)
+		return 0
+	}
+	defer r.Body.Close()
 	return r.StatusCode
 }
 
@@ -154,7 +173,7 @@ func (s *site) programs() map[string]standin.Program {
 			var port, closed int
 			fmt.Sscan(strings.Join(c.Args[len(c.Args)-3:], " "), &host, &port, &closed)
 			found := map[string]any{"got_out": []string{}}
-			if g.Allowed("GET", host, port) && s.wall != "no gateway" {
+			if g.Allowed("GET", host, port, "/", false) && s.wall != "no gateway" {
 				found["gateway"] = get(s.t, port)
 			}
 			switch s.wall {
@@ -172,12 +191,12 @@ func (s *site) programs() map[string]standin.Program {
 		"/bin/sh": func(ctx context.Context, g *standin.Guest, c engine.Command) int {
 			stdin, err := io.ReadAll(c.Stdin)
 			parts := strings.SplitN(string(stdin), "\n", 3)
-			if err != nil || len(c.Args) != 10 || len(parts) != 3 {
+			if err != nil || len(c.Args) != 11 || len(parts) != 3 {
 				s.t.Errorf("unexpected command %q, input error %v", c.Args, err)
 				return 1
 			}
 			a := agent{args: c.Args, stdin: string(stdin), login: parts[0], token: parts[1], goal: parts[2], session: c.Args[9],
-				folder: filepath.Join(g.Files.Name(), c.Args[4]), out: c.Stdout, errors: c.Stderr}
+				folder: filepath.Join(g.Files.Name(), c.Args[4]), guest: g, out: c.Stdout, errors: c.Stderr}
 			fmt.Sscanf(c.Args[6], "http://"+standin.HostName+":%d", &a.port)
 			return s.work(ctx, a)
 		},
@@ -582,4 +601,370 @@ func TestAWrongToolListStartsNoGuest(t *testing.T) {
 		t.Errorf("with a wrong list: status %d, printed %q", status, said)
 	}
 	s.over(ledger.Done)
+}
+
+// web is a request of a guest to a website, by HTTPS.
+type web struct {
+	method, host, path string
+	body               bool
+}
+
+func (w web) sent(a agent) bool { return a.guest.Allowed(w.method, w.host, 443, w.path, w.body) }
+
+// logged returns what the log says of websites and profiles, a line for each
+// entry, and that the log verifies.
+func (s *site) logged() (lines []string) {
+	s.t.Helper()
+	if status, said := s.bulkhead(s.t.Context(), "verify-log"); status != 0 {
+		s.t.Errorf("verify-log: %s", said)
+	}
+	data, err := os.ReadFile(filepath.Join(daemon.GatewayLog(s.state), "gateway.jsonl"))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for line := range strings.Lines(string(data)) {
+		var e gateway.Entry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			s.t.Fatal(err)
+		}
+		switch e.Kind {
+		case gateway.Web, gateway.WebRefused:
+			lines = append(lines, fmt.Sprintf("%s %s %s:%d%s", e.Kind, e.Method, e.Host, e.Port, e.Path))
+		case gateway.Profile:
+			lines = append(lines, fmt.Sprintf("%s %s %q: %s", e.Kind, e.Rules.Profile, e.Rules.Approved, e.Reason))
+		}
+	}
+	return lines
+}
+
+// allowlist is what the owner lets fetch read here.
+func (s *site) allowlist(names string) {
+	s.t.Helper()
+	if err := os.WriteFile(filepath.Join(s.state, "allowlist"), []byte(names), 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// Goal: "table-driven tests of every profile, including a POST and an upload to
+// an allowlisted host, which must be refused", and "every allowed and refused
+// request goes in the log with host, method and path".
+func TestEachProfileAllowsOnlyWhatItNames(t *testing.T) {
+	const sealed, fetch, attended = 1, 2, 4 // the profiles that let a request out
+	table := []struct {
+		web
+		in int
+	}{
+		{web{"GET", "docs.example.com", "/guide?page=2", false}, fetch | attended},
+		{web{"HEAD", "docs.example.com", "/guide", false}, fetch | attended},
+		{web{"POST", "docs.example.com", "/guide", true}, 0},
+		{web{"PUT", "docs.example.com", "/upload", true}, 0},
+		{web{"GET", "docs.example.com", "/upload", true}, 0},
+		{web{"OPTIONS", "docs.example.com", "/", false}, 0},
+		{web{"GET", "evil.example.com", "/", false}, 0},
+		{web{"GET", "issues.example.org", "/list", false}, attended},
+		{web{"POST", "issues.example.org", "/new", true}, attended},
+		{web{"POST", "issues.example.org", "/new/admin", true}, 0},
+		{web{"DELETE", "issues.example.org", "/new", false}, 0},
+		{web{"GET", "read.example.org", "/", false}, attended},
+	}
+	for _, c := range []struct {
+		profile string
+		bit     int
+		options []string
+		starts  string
+	}{
+		{"sealed", sealed, nil, `profile sealed []: the run starts`},
+		{"fetch", fetch, []string{"-profile", "fetch"}, `profile fetch []: the run starts`},
+		{"attended", attended, []string{"-profile", "attended", "-allow", "POST issues.example.org/new", "-allow", "read.example.org"},
+			`profile attended ["POST issues.example.org/new" "read.example.org"]: the run starts`},
+	} {
+		t.Run(c.profile, func(t *testing.T) {
+			s := newSite(t)
+			s.allowlist("docs.example.com\n")
+			want := []string{c.starts}
+			s.work = func(_ context.Context, a agent) int {
+				for _, try := range table {
+					kind, out := "web-refused", try.in&c.bit != 0
+					if out {
+						kind = "web"
+					}
+					if got := try.sent(a); got != out {
+						t.Errorf("%+v went out %t, want %t", try.web, got, out)
+					}
+					want = append(want, fmt.Sprintf("%s %s %s:443%s", kind, try.method, try.host, try.path))
+				}
+				return a.ends("Done.")
+			}
+			s.start()
+			if status, said := s.bulkhead(t.Context(), "run", append(c.options, s.project, "Look around")...); status != 0 {
+				t.Errorf("status %d, printed %q", status, said)
+			}
+			if got := s.logged(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("the log says\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if r := s.over(ledger.Done); r.Profile != c.profile {
+				t.Errorf("the record says %q", r.Profile)
+			}
+		})
+	}
+}
+
+// Goal: a run that holds all three "without attended is refused at start". So is
+// one that would reach the Mac. Nothing is made for either.
+func TestARefusedProfileStartsNothing(t *testing.T) {
+	s := newSite(t)
+	s.start()
+	for says, options := range map[string][]string{
+		"those three together need -profile attended": {"-profile", "fetch", "-allow", "POST example.org/new"},
+		"there is no profile":                         {"-profile", "open"},
+		"is or may be the Mac itself":                 {"-profile", "attended", "-allow", standin.HostName},
+		"not an address or a pattern":                 {"-profile", "attended", "-allow", "192.168.1.1"},
+	} {
+		if status, said := s.bulkhead(t.Context(), "run", append(options, s.project, "Fix it")...); status != 1 || !strings.Contains(said, says) {
+			t.Errorf("%q: status %d, printed %q; want status 1 and %q", options, status, said, says)
+		}
+	}
+	if all := s.records(); len(all) != 0 {
+		t.Errorf("a refused run has a record: %+v", all)
+	}
+}
+
+// Goal: "a run may narrow its own profile, and widen it only through a host
+// approval", and what is approved ends with the run.
+func TestARunNarrowsItselfButOnlyTheOwnerWidensIt(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	read, send := web{"GET", "docs.example.com", "/", false}, web{"POST", "issues.example.org", "/new", true}
+	expect := func(when string, a agent, reads, sends bool) {
+		t.Helper()
+		if r, w := read.sent(a), send.sent(a); r != reads || w != sends {
+			t.Errorf("%s: it reads %t and sends %t, want %t and %t", when, r, w, reads, sends)
+		}
+	}
+	asks := func(a agent, to string, want int) {
+		t.Helper()
+		if status := a.narrows(t, to); status != want {
+			t.Errorf("a guest that asks for %s gets status %d, want %d", to, status, want)
+		}
+	}
+	first := true
+	s.work = func(_ context.Context, a agent) int {
+		if !first {
+			expect("in the next run", a, true, false)
+			return a.ends("Done.")
+		}
+		first = false
+		asks(a, "attended", http.StatusForbidden)
+		expect("after it asked for more", a, true, false)
+		asks(a, "sealed", http.StatusOK)
+		expect("after it asked for less", a, false, false)
+		asks(a, "fetch", http.StatusForbidden)
+		expect("after it asked for its old profile", a, false, false)
+		id := s.records()[0].ID
+		if status, said := s.bulkhead(t.Context(), "profile", id, "fetch", "POST issues.example.org/new"); status != 1 || !strings.Contains(said, "those three together") {
+			t.Errorf("the owner approves an action in fetch: status %d, printed %q", status, said)
+		}
+		if status, said := s.bulkhead(t.Context(), "profile", id, "attended", "POST issues.example.org/new"); status != 0 {
+			t.Errorf("the owner widens it: status %d, printed %q", status, said)
+		}
+		expect("after the owner widened it", a, true, true)
+		if r := s.records()[0]; r.Profile != "attended" || strings.Join(r.Approved, ",") != "POST issues.example.org/new" {
+			t.Errorf("the record says %q with %q", r.Profile, r.Approved)
+		}
+		asks(a, "fetch", http.StatusOK)
+		expect("after it gave up what was approved", a, true, false)
+		return a.ends("Done.")
+	}
+	s.start()
+	for range 2 {
+		if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Fix it"); status != 0 {
+			t.Errorf("status %d, printed %q", status, said)
+		}
+	}
+	var changes []string
+	for _, line := range s.logged() {
+		if strings.HasPrefix(line, "profile ") {
+			changes = append(changes, line)
+		}
+	}
+	want := `profile fetch []: the run starts
+profile sealed []: the guest asked for it
+profile attended ["POST issues.example.org/new"]: the owner asked for it
+profile fetch []: the guest asked for it
+profile fetch []: the run starts`
+	if got := strings.Join(changes, "\n"); got != want {
+		t.Errorf("the log says\n%s\nwant\n%s", got, want)
+	}
+	if status, said := s.bulkhead(t.Context(), "profile", s.records()[0].ID, "sealed"); status != 1 || !strings.Contains(said, "is not going on") {
+		t.Errorf("a run that is over: status %d, printed %q", status, said)
+	}
+}
+
+// Bug: a guest that asked for its own or a narrower profile got the allowlist as it
+// was in the file by then, which may name more than when the owner started the run.
+func TestAGuestGainsNothingFromANewAllowlist(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	old, added := web{"GET", "docs.example.com", "/", false}, web{"GET", "new.example.com", "/", false}
+	s.work = func(_ context.Context, a agent) int {
+		reads := func(when string, wantOld, wantAdded bool) {
+			t.Helper()
+			if o, n := old.sent(a), added.sent(a); o != wantOld || n != wantAdded {
+				t.Errorf("%s: the old site is allowed %t and the new one %t, want %t and %t", when, o, n, wantOld, wantAdded)
+			}
+		}
+		id := s.records()[0].ID
+		s.allowlist("docs.example.com\nnew.example.com\n")
+		if status := a.narrows(t, "fetch"); status != http.StatusOK {
+			t.Errorf("a guest that asks for the profile it has gets status %d", status)
+		}
+		reads("the same profile", true, false)
+		if status, said := s.bulkhead(t.Context(), "profile", id, "attended"); status != 0 {
+			t.Errorf("the owner widens it: status %d, printed %q", status, said)
+		}
+		reads("the owner's change", true, true)
+		s.allowlist("docs.example.com\nnew.example.com\nnewer.example.com\n")
+		if status := a.narrows(t, "fetch"); status != http.StatusOK {
+			t.Errorf("a guest that asks for less gets status %d", status)
+		}
+		if (web{"GET", "newer.example.com", "/", false}).sent(a) {
+			t.Error("a narrower profile gave the guest a site it did not have")
+		}
+		return a.ends("Done.")
+	}
+	s.start()
+	if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Look around"); status != 0 {
+		t.Errorf("status %d, printed %q", status, said)
+	}
+	var profiles []string
+	for _, line := range s.logged() {
+		if strings.HasPrefix(line, "profile ") {
+			profiles = append(profiles, line)
+		}
+	}
+	want := "profile fetch []: the run starts\nprofile attended []: the owner asked for it\n" +
+		"profile fetch []: the guest asked for it"
+	if got := strings.Join(profiles, "\n"); got != want {
+		t.Errorf("the log says\n%s\nwant\n%s", got, want)
+	}
+}
+
+// Bug: a mistake in the allowlist kept the owner from sealing a run, which reads
+// nothing on the list.
+func TestAMistakeInTheAllowlistKeepsNoRunFromSealed(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	read := web{"GET", "docs.example.com", "/", false}
+	s.work = func(_ context.Context, a agent) int {
+		s.allowlist("https://not-a-name/\n")
+		id := s.records()[0].ID
+		if status, said := s.bulkhead(t.Context(), "profile", id, "attended"); status != 1 {
+			t.Errorf("the mistake does not matter to attended: status %d, printed %q", status, said)
+		}
+		if status, said := s.bulkhead(t.Context(), "profile", id, "sealed"); status != 0 {
+			t.Errorf("the owner seals it: status %d, printed %q", status, said)
+		}
+		if read.sent(a) {
+			t.Error("the sealed run still reads a website")
+		}
+		return a.ends("Done.")
+	}
+	s.start()
+	if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Look around"); status != 0 {
+		t.Errorf("status %d, printed %q", status, said)
+	}
+	s.work = func(_ context.Context, a agent) int { return a.ends("Done.") }
+	if status, said := s.bulkhead(t.Context(), "run", s.project, "Look around"); status != 0 {
+		t.Errorf("a run that starts sealed: status %d, printed %q", status, said)
+	}
+}
+
+// Goal: "every allowed and refused request goes in the log". So that a guest
+// cannot fill the Mac's disk with it, a run that makes 10,000 is stopped; what it
+// did until then is kept.
+func TestARunThatFloodsTheLogIsStopped(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	s.work = func(ctx context.Context, a agent) int {
+		workspacetest.Write(t, a.folder, "half.txt", "half\n", 0o644)
+		read := web{"GET", "docs.example.com", "/", false}
+		for i := range 10_000 {
+			if !read.sent(a) {
+				t.Errorf("request %d was refused", i+1)
+				return 1
+			}
+		}
+		if read.sent(a) {
+			t.Error("request 10001 went out")
+		}
+		<-ctx.Done()
+		return 1
+	}
+	s.start()
+	const says = "this run was stopped after 10000 web requests"
+	if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Read it all"); status != 1 || !strings.Contains(said, says) {
+		t.Errorf("status %d, printed %q; want status 1 and %q", status, said, says)
+	}
+	if status, said := s.bulkhead(t.Context(), "review", s.kept(s.records()[0].ID).ID); status != 0 || !strings.Contains(said, "+half") {
+		t.Errorf("review: status %d, printed %q", status, said)
+	}
+	if n := len(s.logged()); n != 10_001 { // with the line that says how the run started
+		t.Errorf("the log has %d lines about it, want 10001", n)
+	}
+}
+
+// Bug: only Claude Code's own command was stopped at 10,000 lines, so what the guest
+// did while its patch was collected had no end. Here that is a filter of its Git.
+func TestAGuestThatFloodsTheLogWhileItsPatchIsCollectedIsStopped(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	read := web{"GET", "docs.example.com", "/", false}
+	s.work = func(_ context.Context, a agent) int { return a.ends("Done.") }
+	s.git = func(ctx context.Context, g *standin.Guest, _ engine.Command) int {
+		for range 10_001 {
+			read.sent(agent{guest: g})
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(20 * time.Second):
+			t.Error("the guest's Git was not stopped")
+		}
+		return 1
+	}
+	s.start()
+	const says = "there is no patch: the guest went on after 10000 web requests"
+	if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Read it all"); status != 1 || !strings.Contains(said, says) {
+		t.Errorf("status %d, printed %q; want status 1 and %q", status, said, says)
+	}
+	s.over(ledger.Done)
+}
+
+// Bug: as above, for a guest that was stopped at 10,000 lines before: the stop came
+// only once in a run.
+func TestAFloodThatGoesOnIsStoppedAgain(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	read := web{"GET", "docs.example.com", "/", false}
+	s.work = func(ctx context.Context, a agent) int {
+		for range 10_001 {
+			read.sent(a)
+		}
+		<-ctx.Done()
+		return 1
+	}
+	s.git = func(ctx context.Context, g *standin.Guest, _ engine.Command) int {
+		read.sent(agent{guest: g})
+		select {
+		case <-ctx.Done():
+		case <-time.After(20 * time.Second):
+			t.Error("the guest's Git was not stopped")
+		}
+		return 1
+	}
+	s.start()
+	const says = "this run was stopped after 10000 web requests and refused connections; there is no patch: the guest went on"
+	if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Read it all"); status != 1 || !strings.Contains(said, says) {
+		t.Errorf("status %d, printed %q; want status 1 and %q", status, said, says)
+	}
+	s.kept(s.records()[0].ID)
 }

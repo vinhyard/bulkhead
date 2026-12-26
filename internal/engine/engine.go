@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Limits that hold on every engine, so that a caller written against one engine
@@ -58,6 +60,10 @@ var (
 // An engine also refuses an allowed host whenever its name resolves to the Mac
 // or to any other private address. Validate cannot: it sees names, and any name
 // can be made to point at the Mac.
+//
+// An engine tells Options.Watch about every web request a guest makes to another
+// host than the Mac's gateway, and about every connection it refuses. Of refusals
+// alone it may miss some while a guest floods it; OpenShell 0.1.12 does.
 //
 // Nothing of the owner is in a guest but what CopyIn and Exec bring: an engine
 // mounts no folder of the Mac, passes on no SSH agent and makes no account for
@@ -111,7 +117,9 @@ type Engine interface {
 
 	// SetNetwork replaces the network limits of a guest, running or stopped. They
 	// hold when it returns, and stay through Stop and Start: a stopped guest must
-	// not run under its old ones for a moment once it starts.
+	// not run under its old ones for a moment once it starts. If it fails with
+	// another error than ErrInvalid or ErrNotFound, the guest is stopped: nobody
+	// knows which limits it has.
 	SetNetwork(ctx context.Context, name string, network Network) error
 
 	// Close stops every running guest, as Stop does, and ends every program the
@@ -203,22 +211,58 @@ type Network struct {
 	Allow       []Endpoint
 }
 
-// Endpoint is one web server a guest may reach.
+// MaxHosts is how many web servers a guest may be allowed. OpenShell 0.1.12 takes
+// 32 names in one place, and a longer list is one that nobody reads.
+const MaxHosts = 32
+
+// Endpoint is one web server a guest may read from, with GET and HEAD requests
+// that carry no body. Actions are what else it may do there.
 type Endpoint struct {
-	Host   string
-	Port   int
-	Access Access
+	Host    string
+	Port    int
+	Actions []Action
 }
 
-// Access is what a guest may ask of an Endpoint.
-type Access string
+// Action is one kind of request that changes something: a method on one exact
+// path. It may carry a body and any query.
+type Action struct{ Method, Path string }
 
-const (
-	// ReadOnly allows GET and HEAD.
-	ReadOnly Access = "read-only"
-	// Full allows every method.
-	Full Access = "full"
-)
+// methods are those an Action may have. The others either only read or, as
+// CONNECT, turn a request into something no engine can check.
+var methods = []string{"POST", "PUT", "PATCH", "DELETE"}
+
+// Without the characters some engine takes for a pattern, and those with two
+// spellings.
+var validPath = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
+
+// check reports why no engine accepts a.
+func (a Action) check() error {
+	if !slices.Contains(methods, a.Method) {
+		return fmt.Errorf("%w: method %q: use one of %s", ErrInvalid, a.Method, strings.Join(methods, ", "))
+	}
+	if clean := path.Clean(a.Path); !validPath.MatchString(a.Path) || a.Path != clean && a.Path != clean+"/" {
+		return fmt.Errorf("%w: path %q: use an exact path of letters, digits and . _ ~ -", ErrInvalid, a.Path)
+	}
+	return nil
+}
+
+// Traffic is one thing a guest tried to reach: a web request, or a connection
+// that never became one.
+type Traffic struct {
+	Guest string
+	Time  time.Time
+	// Refused says why it did not go out, and is empty if it may.
+	Refused string
+	// Method is empty for a connection.
+	Method string
+	// Host is a name or an address, as the guest gave it. OpenShell 0.1.12 names
+	// none for a refused packet that is neither TCP nor a name lookup.
+	Host string
+	Port int
+	// Path is a request's path. That of an allowed request has its query too; of
+	// a refused one, OpenShell 0.1.12 does not say whether it had one.
+	Path string
+}
 
 // The last label must hold a letter, which leaves out IPv4 addresses.
 var validHost = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?$`)
@@ -235,6 +279,10 @@ func (n Network) Validate(hostName string) error {
 	if n.GatewayPort < 0 || n.GatewayPort > 65535 {
 		return fmt.Errorf("%w: gateway port %d", ErrInvalid, n.GatewayPort)
 	}
+	if len(n.Allow) > MaxHosts {
+		return fmt.Errorf("%w: %d websites; a guest may be allowed %d", ErrInvalid, len(n.Allow), MaxHosts)
+	}
+	seen := map[string]bool{}
 	for _, e := range n.Allow {
 		switch {
 		case !validHost.MatchString(e.Host):
@@ -243,8 +291,14 @@ func (n Network) Validate(hostName string) error {
 			return fmt.Errorf("%w: host %q is or may be the Mac itself", ErrInvalid, e.Host)
 		case e.Port < 1 || e.Port > 65535:
 			return fmt.Errorf("%w: port %d for %s", ErrInvalid, e.Port, e.Host)
-		case e.Access != ReadOnly && e.Access != Full:
-			return fmt.Errorf("%w: access %q for %s", ErrInvalid, e.Access, e.Host)
+		case seen[e.Host]:
+			return fmt.Errorf("%w: host %s is there twice", ErrInvalid, e.Host)
+		}
+		seen[e.Host] = true
+		for _, a := range e.Actions {
+			if err := a.check(); err != nil {
+				return fmt.Errorf("%s: %w", e.Host, err)
+			}
 		}
 	}
 	return nil
@@ -254,6 +308,11 @@ func (n Network) Validate(hostName string) error {
 type Options struct {
 	// StateDir is a folder for the engine's own files. It may not exist yet.
 	StateDir string
+	// Watch, if it is set, is told of all Traffic. For a request that may go out
+	// it is called first, and an error from it refuses the request. A refusal is
+	// told within seconds, and at the latest before Stop, Delete or Close returns.
+	// It is called from several goroutines at once, and must not call the engine.
+	Watch func(Traffic) error
 }
 
 // Factory opens an engine. It fails if the engine cannot run here, or cannot

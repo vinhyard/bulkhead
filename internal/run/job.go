@@ -17,6 +17,7 @@ import (
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/policy"
 	"github.com/vinhyard/bulkhead/internal/tools"
 	"github.com/vinhyard/bulkhead/internal/workspace"
 )
@@ -39,6 +40,12 @@ type job struct {
 	cancel context.CancelCauseFunc // ends the run's own context
 	// started is true once Claude Code may have changed something in the guest.
 	started bool
+
+	rules   policy.Rules   // guarded by Runner.changing, as the next two are
+	list    []string       // the allowlist as it was when the owner set the rules
+	limits  engine.Network // what the rules stand for
+	traffic int            // guarded by Runner.mu, as the next is
+	enough  func(error)
 }
 
 // do gets a running guest from ready and has Claude Code work in it. The caller
@@ -67,15 +74,16 @@ func (j *job) do(ctx context.Context, ready func(context.Context) error) (ending
 func (j *job) prepare(ctx context.Context) error {
 	guest := j.record.Guest
 	j.say("starting a guest")
+	_, limits := j.allowed()
 	err := j.Engine.Create(ctx, engine.Spec{Name: guest, Image: j.image, Main: []string{"sleep", "infinity"},
-		CPUs: cpus, MemoryMiB: memoryMiB, Network: j.network()})
+		CPUs: cpus, MemoryMiB: memoryMiB, Network: limits})
 	if err != nil {
 		return err
 	}
 	if err := checkWall(ctx, j.Engine, guest, j.Port); err != nil {
 		return err
 	}
-	j.say("the guest reaches the model and nothing else; copying the project in")
+	j.say("the guest reaches the model and " + reach(limits) + "; copying the project in")
 	if _, err := j.project.CopyIn(ctx, j.Engine, guest, projectFolder, j.record.Commit); err != nil {
 		return err
 	}
@@ -87,8 +95,11 @@ func (j *job) wake(ctx context.Context) error {
 	guest := j.record.Guest
 	j.say("starting the run's guest again")
 	// Before it runs: this daemon's gateway may be on another port, and the Mac on
-	// another network.
-	if err := j.Engine.SetNetwork(ctx, guest, j.network()); err != nil {
+	// another network. The owner must not change the limits in between.
+	j.changing.Lock()
+	err := j.Engine.SetNetwork(ctx, guest, j.limits)
+	j.changing.Unlock()
+	if err != nil {
 		return err
 	}
 	if err := j.Engine.Start(ctx, guest); err != nil {
@@ -96,8 +107,6 @@ func (j *job) wake(ctx context.Context) error {
 	}
 	return checkWall(ctx, j.Engine, guest, j.Port)
 }
-
-func (j *job) network() engine.Network { return engine.Network{GatewayPort: j.Port} }
 
 // finishGoal has Claude Code work, and brings the patch out.
 func (j *job) finishGoal(ctx context.Context) (ending, error) {
@@ -113,11 +122,18 @@ func (j *job) finishGoal(ctx context.Context) (ending, error) {
 	// The guest's Git may never return, and the owner's stop no longer counts here.
 	taking, end := context.WithTimeout(ctx, j.Taking)
 	defer end()
+	// What the guest left running, or a filter its Git starts, can go on making
+	// requests.
+	taking, enough := context.WithCancelCause(taking)
+	defer enough(nil)
+	j.onTraffic(enough)
 	if err := workspace.Collect(taking, j.Engine, j.State, j.record, projectFolder, j.secrets()...); err != nil {
 		if ctx.Err() != nil || errors.Is(err, engine.ErrNotRunning) {
 			return ending{}, err
 		}
-		if taking.Err() != nil {
+		if context.Cause(taking) == errTraffic {
+			err = fmt.Errorf("the guest went on after %d web requests and refused connections", maxTraffic)
+		} else if taking.Err() != nil {
 			err = fmt.Errorf("it took over %s to take out", j.Taking)
 		}
 		ended.proof = nil
@@ -160,8 +176,9 @@ func (j *job) work(ctx context.Context) (ending, error) {
 		// the real one in its place.
 		variable, login = "ANTHROPIC_API_KEY", j.token
 	}
+	rules, limits := j.allowed()
 	args := []string{"/bin/sh", "-c", launch, "launch.sh", projectFolder, toolsFolder,
-		fmt.Sprintf("http://%s:%d", j.Engine.HostName(), j.Port), j.record.Model, variable, session(id)}
+		fmt.Sprintf("http://%s:%d", j.Engine.HostName(), j.Port), j.record.Model, variable, session(id), reach(limits) + "." + giveUp(rules)}
 	goal := j.record.Goal
 	if j.record.Details != "" {
 		goal += "\n\n" + j.record.Details
@@ -180,6 +197,7 @@ func (j *job) work(ctx context.Context) (ending, error) {
 		return ending{}, errOwner
 	}
 	j.started = true
+	j.onTraffic(stop)
 	status, err := j.Engine.Exec(working, guest, engine.Command{Args: args,
 		Stdin: strings.NewReader(login + "\n" + j.token + "\n" + goal), Stdout: news, Stderr: &said})
 	j.going.now(nil)

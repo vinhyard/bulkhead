@@ -198,6 +198,74 @@ func TestAStoppedRunGoesOnInItsGuest(t *testing.T) {
 	}
 }
 
+// Goal: a run may "widen only through host approval", and what is approved is for
+// that run. So a run that goes on has what it had, and one that repairs it nothing.
+func TestAResumedRunReachesWhatItDid(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	read, send, added := web{"GET", "docs.example.com", "/", false}, web{"POST", "issues.example.org", "/new", true}, web{"GET", "new.example.com", "/", false}
+	expect := func(when string, a agent, reads, sends, adds bool) {
+		t.Helper()
+		if r, w, n := read.sent(a), send.sent(a), added.sent(a); r != reads || w != sends || n != adds {
+			t.Errorf("%s: it reads %t, sends %t and reads the new site %t; want %t, %t and %t", when, r, w, n, reads, sends, adds)
+		}
+	}
+	stops := func(a agent) int {
+		a.asks(t)
+		a.asks(t)
+		return 1
+	}
+	s.work = func(_ context.Context, a agent) int {
+		expect("at first", a, true, true, false)
+		return stops(a)
+	}
+	s.start()
+	_, said := s.bulkhead(t.Context(), "run", "-profile", "attended", "-allow", "POST issues.example.org/new", "-steps", "1", s.project, "Fix it")
+	id := s.name(said)
+	s.kept(id)
+
+	s.allowlist("docs.example.com\nnew.example.com\n")
+	s.work = func(_ context.Context, a agent) int {
+		expect("after resume", a, true, true, true)
+		if status := a.narrows(t, "sealed"); status != http.StatusOK {
+			t.Errorf("a guest that asks for sealed gets status %d", status)
+		}
+		return stops(a)
+	}
+	s.refused("this run reached its limit of 2 steps", "resume", "-steps", "2", id)
+
+	s.work = func(_ context.Context, a agent) int {
+		expect("after it sealed itself", a, false, false, false)
+		return a.ends("Proof needed: ci")
+	}
+	s.must("resume", "-steps", "3", id)
+	said = s.must("log", id)
+	for _, want := range []string{
+		"may reach: attended with POST issues.example.org/new; the run starts",
+		"may reach: attended with POST issues.example.org/new; the run goes on",
+		"may reach: sealed; the guest asked for it",
+		"  POST issues.example.org:443/new\n",
+		"  GET new.example.com:443/ refused: ",
+	} {
+		if !strings.Contains(said, want) {
+			t.Errorf("log does not show %q:\n%s", want, said)
+		}
+	}
+
+	// A repair, of a run that ended with reach.
+	s.work = func(_ context.Context, a agent) int {
+		workspacetest.Write(t, a.folder, "star.txt", "brokn\n", 0o644)
+		return a.ends("Proof needed: ci")
+	}
+	failed := s.name(s.must("run", "-profile", "fetch", s.project, "Fix it"))
+	s.work = func(_ context.Context, a agent) int {
+		expect("in a repair", a, false, false, false)
+		return a.ends("Done.")
+	}
+	s.input = "FAIL"
+	s.must("proof", failed, "ci", "failed")
+}
+
 // stopped makes a run that stopped at its one step, with a file in its patch.
 func (s *site) stopped() (id string) {
 	s.t.Helper()

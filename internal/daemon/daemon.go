@@ -24,6 +24,7 @@ import (
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/image"
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/policy"
 	"github.com/vinhyard/bulkhead/internal/run"
 	"github.com/vinhyard/bulkhead/internal/workspace"
 )
@@ -77,7 +78,10 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 		return err
 	}
 	defer func() { err = errors.Join(err, records.Close()) }()
-	guests, err := engines.Open(ctx, o.Engine, engine.Options{StateDir: filepath.Join(state, "engine")})
+	// The runner logs what guests do on the network, so the engine needs it first.
+	// It is whole before there is a run, and until then it takes no traffic.
+	runner := &run.Runner{Name: o.Engine, Records: records, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Taking: o.Taking, Image: o.Image, Forwarding: o.Forwarding}
+	guests, err := engines.Open(ctx, o.Engine, engine.Options{StateDir: filepath.Join(state, "engine"), Watch: runner.Watch})
 	if err != nil {
 		return err
 	}
@@ -86,7 +90,7 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 		o.Upstream = gateway.Anthropic
 	}
 	model, err := gateway.Open(ctx, gateway.Config{Dir: GatewayLog(state), Ledger: records,
-		Upstream: o.Upstream, Key: o.Key, PlanToken: o.PlanToken, Day: o.Day})
+		Upstream: o.Upstream, Key: o.Key, PlanToken: o.PlanToken, Day: o.Day, Narrow: runner.Narrow})
 	if err != nil {
 		return err
 	}
@@ -104,8 +108,7 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 		err = errors.Join(err, <-served)
 	}()
 
-	runner := &run.Runner{Engine: guests, Name: o.Engine, Records: records, Gateway: model,
-		Port: port.Addr().(*net.TCPAddr).Port, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Taking: o.Taking, Image: o.Image, Forwarding: o.Forwarding}
+	runner.Engine, runner.Gateway, runner.Port = guests, model, port.Addr().(*net.TCPAddr).Port
 	if runner.Keep == 0 {
 		runner.Keep = run.Kept
 	}
@@ -201,6 +204,16 @@ func serve(ctx context.Context, state string, runner *run.Runner, gatewayEnded c
 	mux.HandleFunc("GET /day", func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(runner.Gateway.Today())
 	})
+	mux.HandleFunc("POST /profile", func(w http.ResponseWriter, q *http.Request) {
+		var asked change
+		err := json.NewDecoder(http.MaxBytesReader(w, q.Body, 1<<20)).Decode(&asked)
+		if err == nil {
+			err = runner.Change(q.Context(), asked.Run, asked.Rules)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	ended := make(chan error, 1)
@@ -217,6 +230,12 @@ func serve(ctx context.Context, state string, runner *run.Runner, gatewayEnded c
 	last, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	return errors.Join(err, server.Shutdown(last))
+}
+
+// change asks for other rules for a live run.
+type change struct {
+	Run   string
+	Rules policy.Rules
 }
 
 // event is one line of the daemon's answer to a request about a run. The last one
@@ -302,6 +321,19 @@ func call(ctx context.Context, state, method, path string, body io.Reader) (*htt
 		return nil, fmt.Errorf("the daemon answered %s: %s", r.Status, bytes.TrimSpace(said))
 	}
 	return r, nil
+}
+
+// Change puts a live run on other rules.
+func Change(ctx context.Context, state, run string, rules policy.Rules) error {
+	body, err := json.Marshal(change{run, rules})
+	if err != nil {
+		return err
+	}
+	r, err := call(ctx, state, http.MethodPost, "/profile", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	return r.Body.Close()
 }
 
 // ask sends the daemon a request that events answer.

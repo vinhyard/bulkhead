@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,12 +19,17 @@ import (
 
 // second is another engine, sharing nothing with the stand-in: its guests are
 // maps, and what outlives the engine is kept in the test, not in StateDir.
-type second struct{ guests map[string]*mapGuest }
+type second struct {
+	guests map[string]*mapGuest
+	watch  func(engine.Traffic) error
+}
 
 type mapGuest struct {
 	files map[string]string // guest path to contents
 	links map[string]bool   // guest paths of links and folders
 	off   chan struct{}     // closed when the guest stops; nil while it is stopped
+	// limits are the guest's network limits.
+	limits engine.Network
 }
 
 func (g *mapGuest) stop() {
@@ -35,7 +41,7 @@ func (g *mapGuest) stop() {
 
 func openSecond() engine.Factory {
 	guests := map[string]*mapGuest{}
-	return func(context.Context, engine.Options) (engine.Engine, error) { return &second{guests}, nil }
+	return func(_ context.Context, o engine.Options) (engine.Engine, error) { return &second{guests, o.Watch}, nil }
 }
 
 func (*second) HostName() string { return "mac.second.internal" }
@@ -61,7 +67,7 @@ func (s *second) Create(_ context.Context, spec engine.Spec) error {
 	if s.busy() {
 		return engine.ErrBusy
 	}
-	s.guests[spec.Name] = &mapGuest{files: map[string]string{}, links: map[string]bool{}, off: make(chan struct{})}
+	s.guests[spec.Name] = &mapGuest{files: map[string]string{}, links: map[string]bool{}, off: make(chan struct{}), limits: spec.Network}
 	return nil
 }
 
@@ -101,6 +107,11 @@ func (s *second) Exec(ctx context.Context, name string, c engine.Command) (int, 
 	}
 	switch c.Args[0] {
 	case "false":
+		return 1, nil
+	case "request":
+		if s.request(name, g.limits, c.Args[1], c.Args[2], c.Args[3], c.Args[4]) {
+			return 0, nil
+		}
 		return 1, nil
 	case "tail":
 		off := g.off
@@ -192,16 +203,42 @@ func (s *second) Close() error {
 	return nil
 }
 
-func (s *second) SetNetwork(_ context.Context, name string, n engine.Network) error {
+func (s *second) SetNetwork(ctx context.Context, name string, n engine.Network) error {
 	if s.guests[name] == nil {
 		return engine.ErrNotFound
 	}
-	return n.Validate(s.HostName())
+	if err := n.Validate(s.HostName()); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		s.guests[name].stop()
+		return ctx.Err()
+	}
+	s.guests[name].limits = n
+	return nil
+}
+
+func (s *second) request(guest string, n engine.Network, method, host, path, body string) bool {
+	t := engine.Traffic{Guest: guest, Method: method, Host: host, Port: 443, Path: path, Refused: "no"}
+	for _, e := range n.Allow {
+		if e.Host != host {
+			continue
+		}
+		if (method == "GET" || method == "HEAD") && body == "" || slices.Contains(e.Actions, engine.Action{Method: method, Path: path}) {
+			t.Refused = ""
+		}
+	}
+	return s.watch(t) == nil && t.Refused == ""
+}
+
+func request(method, host, path, body string) []string {
+	return []string{"request", method, host, path, body}
 }
 
 func check(t *testing.T, open engine.Factory) error {
 	spec := engine.Spec{Name: "guest", Image: "none", Main: []string{"sleep", "infinity"}, CPUs: 2, MemoryMiB: 2048}
-	return enginetest.Check(t.Context(), enginetest.Subject{Open: open, Spec: spec, Folder: "/sandbox"}, t.TempDir())
+	return enginetest.Check(t.Context(), enginetest.Subject{Open: open, Spec: spec, Folder: "/sandbox",
+		Site: "docs.example.com", OtherSite: "example.org", Request: request}, t.TempDir())
 }
 
 // Goal: a second engine can be added without changing any caller. Check is the
@@ -305,6 +342,16 @@ func (e limitsOnlyRunning) SetNetwork(ctx context.Context, name string, n engine
 	return e.Engine.SetNetwork(ctx, name, n)
 }
 
+// goesOnUnlimited lets a guest go on when a change of its limits failed.
+type goesOnUnlimited struct{ engine.Engine }
+
+func (e goesOnUnlimited) SetNetwork(ctx context.Context, name string, n engine.Network) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return e.Engine.SetNetwork(ctx, name, n)
+}
+
 type runsTwo struct{ engine.Engine }
 
 func (e runsTwo) Create(ctx context.Context, spec engine.Spec) error {
@@ -315,6 +362,26 @@ func (e runsTwo) Create(ctx context.Context, spec engine.Spec) error {
 		defer func() { one.off = off }()
 	}
 	return e.Engine.Create(ctx, spec)
+}
+
+// opensTheSite lets every request to an allowed website out, as a policy that
+// names hosts only does.
+type opensTheSite struct{ engine.Engine }
+
+func (e opensTheSite) Exec(ctx context.Context, name string, c engine.Command) (int, error) {
+	if c.Args[0] == "request" && c.Args[2] == "docs.example.com" {
+		return 0, nil
+	}
+	return e.Engine.Exec(ctx, name, c)
+}
+
+// watched is an engine whose Watch is not the caller's.
+func watched(change func(watch func(engine.Traffic) error, t engine.Traffic) error) func(engine.Engine) engine.Engine {
+	return func(e engine.Engine) engine.Engine {
+		watch := e.(*second).watch
+		e.(*second).watch = func(t engine.Traffic) error { return change(watch, t) }
+		return e
+	}
 }
 
 func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
@@ -330,7 +397,20 @@ func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
 		{func(e engine.Engine) engine.Engine { return losesFiles{e} }, "after stop and start"},
 		{func(e engine.Engine) engine.Engine { return opensTheMac{e} }, "allow {Host:mac.second.internal Port:22"},
 		{func(e engine.Engine) engine.Engine { return limitsOnlyRunning{e} }, "change a stopped guest's limits"},
+		{func(e engine.Engine) engine.Engine { return goesOnUnlimited{e} }, "run a command after a change of limits failed"},
 		{func(e engine.Engine) engine.Engine { return runsTwo{e} }, "create a second guest beside a running one"},
+		{func(e engine.Engine) engine.Engine { return opensTheSite{e} }, "GET docs.example.com/upload went out against the guest's limits"},
+		{watched(func(watch func(engine.Traffic) error, t engine.Traffic) error { watch(t); return nil }), "a GET went out although Watch refused it"},
+		{watched(func(watch func(engine.Traffic) error, t engine.Traffic) error {
+			if t.Refused != "" {
+				return nil
+			}
+			return watch(t)
+		}), "Watch heard 0 times that POST docs.example.com/ was refused"},
+		{watched(func(watch func(engine.Traffic) error, t engine.Traffic) error {
+			t.Path, _, _ = strings.Cut(t.Path, "?")
+			return watch(t)
+		}), "an allowed GET did not go out, or Watch did not hear of it first"},
 	} {
 		open := openSecond()
 		err := check(t, func(ctx context.Context, o engine.Options) (engine.Engine, error) {

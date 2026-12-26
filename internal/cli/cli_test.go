@@ -104,6 +104,8 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 		{nil, "", 2, "usage:"},
 		{[]string{"lnad"}, "", 2, `unknown command "lnad"`},
 		{[]string{"run", "project"}, "", 2, "run needs a project and one goal"},
+		{[]string{"profile", "r1"}, "", 2, "profile needs a run and a profile"},
+		{[]string{"profile", "-state", empty, "r1", "sealed"}, "", 1, "no daemon runs with the state folder " + empty},
 		{[]string{"engines", "x"}, "", 2, "engines takes no arguments"},
 		{[]string{"daemon", "-engine", "stand-in"}, "", 2, "needs -pay plan or -pay key"},
 		{[]string{"daemon", "-engine", "stand-in", "-state", t.TempDir(), "-pay", "plan", "-stdin"}, "\n", 1, "no credential"},

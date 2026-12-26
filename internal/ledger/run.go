@@ -20,8 +20,10 @@ type Run struct {
 	// of a failed check.
 	Details string `json:"details,omitempty"`
 	Model   string `json:"model,omitempty"`
-	// Profile names the network profile.
-	Profile string `json:"profile"`
+	// Profile names the network profile, and Approved are the websites and actions
+	// the owner approved for this run. See policy.Rules.
+	Profile  string   `json:"profile"`
+	Approved []string `json:"approved,omitempty"`
 	// Engine and Guest find the guest again after the daemon restarts.
 	Engine string `json:"engine"`
 	Guest  string `json:"guest"`
@@ -92,6 +94,7 @@ const (
 	AtTime     Stop = "minutes"
 	AtDay      Stop = "day" // the limit of all runs together
 	AtRefusals Stop = "refusals"
+	AtTraffic  Stop = "traffic" // requests past the gateway, to websites
 )
 
 // MicroUSD is money in millionths of a US dollar, so that adding up many small

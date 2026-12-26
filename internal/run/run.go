@@ -18,6 +18,7 @@ import (
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/policy"
 	"github.com/vinhyard/bulkhead/internal/tools"
 	"github.com/vinhyard/bulkhead/internal/workspace"
 )
@@ -63,10 +64,11 @@ type Runner struct {
 	// Forwarding reports whether the Mac passes traffic between its networks.
 	Forwarding func() (bool, error)
 
-	one sync.Mutex
-
-	mu  sync.Mutex
-	now *going // nil while no run is going on
+	one      sync.Mutex
+	changing sync.Mutex // held while a live run's rules change, and guards job.rules
+	mu       sync.Mutex // guards now and live, and how much live did
+	now      *going     // nil while no run is going on
+	live     *job       // the run whose guest may do something
 }
 
 // Request is one goal for one project.
@@ -82,6 +84,7 @@ type Request struct {
 	Fixes   string
 	Model   string
 	Limits  ledger.Limits
+	Rules   policy.Rules
 }
 
 func (r Request) check() error {
@@ -191,6 +194,14 @@ func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (l
 	if err := r.mayStart(); err != nil {
 		return ledger.Run{}, err
 	}
+	allowed, err := r.allowlist(q.Rules.Profile)
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	limits, err := r.network(q.Rules, allowed)
+	if err != nil {
+		return ledger.Run{}, err
+	}
 	id := strings.ToLower(rand.Text()[:10])
 	daemon := ctx
 	ctx, g, cancel, end := r.begin(ctx, owner, id)
@@ -225,15 +236,20 @@ func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (l
 	}
 
 	record := ledger.Run{ID: id, Project: project.GitDir, Commit: commit, Goal: q.Goal, Details: q.Details, Model: q.Model,
-		Profile: "sealed", Engine: r.Name, Guest: "run-" + id, State: ledger.Running, Created: time.Now(), Limits: q.Limits,
+		Profile: string(q.Rules.Profile), Approved: q.Rules.Approved, Engine: r.Name, Guest: "run-" + id, State: ledger.Running, Created: time.Now(), Limits: q.Limits,
 		Require: q.Require, Fixes: q.Fixes}
 	if err := r.Records.Add(ctx, record); err != nil {
 		return ledger.Run{}, err
 	}
-	j := job{Runner: r, record: record, project: project, needed: needed, image: image, daemon: daemon, going: g, cancel: cancel}
+	j := job{Runner: r, record: record, project: project, needed: needed, image: image, daemon: daemon, going: g, cancel: cancel,
+		rules: q.Rules, list: allowed, limits: limits, enough: func(error) {}}
 	defer j.keepNews(say)()
 	j.say("run " + id)
-	if q.Fixes != "" {
+	r.setLive(&j)
+	// Until the guest is put away, the engine still tells what it did.
+	defer r.setLive(nil)
+	err = r.Gateway.Changed(id, q.Rules, "the run starts")
+	if err == nil && q.Fixes != "" {
 		err = r.Records.Update(ctx, q.Fixes, func(failed *ledger.Run) error {
 			failed.FixedBy = id
 			return nil
@@ -263,6 +279,16 @@ func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) 
 	if err != nil {
 		return ledger.Run{}, err
 	}
+	// Only its owner resumes a run, so it goes by the allowlist as it is now.
+	rules := policy.Rules{Profile: policy.Profile(before.Profile), Approved: before.Approved}
+	allowed, err := r.allowlist(rules.Profile)
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	limits, err := r.network(rules, allowed)
+	if err != nil {
+		return ledger.Run{}, err
+	}
 	project, err := workspace.Open(ctx, before.Project)
 	if err != nil {
 		return ledger.Run{}, err
@@ -288,10 +314,16 @@ func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) 
 	if err != nil {
 		return ledger.Run{}, err
 	}
-	j := job{Runner: r, record: record, project: project, daemon: daemon, going: g, cancel: cancel}
+	j := job{Runner: r, record: record, project: project, daemon: daemon, going: g, cancel: cancel,
+		rules: rules, list: allowed, limits: limits, enough: func(error) {}}
 	defer j.keepNews(say)()
 	j.say("run " + record.ID + " goes on")
-	ended, err := j.do(ctx, j.wake)
+	r.setLive(&j)
+	defer r.setLive(nil)
+	var ended ending
+	if err = r.Gateway.Changed(record.ID, rules, "the run goes on"); err == nil {
+		ended, err = j.do(ctx, j.wake)
+	}
 	if err != nil && !j.started {
 		return j.putBack(ctx, before, err)
 	}

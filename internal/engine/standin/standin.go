@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
 )
@@ -38,22 +39,36 @@ type Guest struct {
 	// Files is the guest's file system, with "." as its root folder. A path or
 	// link that leaves it fails.
 	Files   *os.Root
+	name    string
+	watch   func(engine.Traffic) error
 	network func() (limits engine.Network, running bool)
 }
 
-// Allowed reports whether the guest's network limits let a request through now.
-// A stopped guest reaches nothing.
-func (g *Guest) Allowed(method, host string, port int) bool {
+// Allowed reports whether the guest's network limits let a request through now,
+// and tells of it as an engine must. A path may have a query. A stopped guest
+// reaches nothing.
+func (g *Guest) Allowed(method, host string, port int, path string, body bool) bool {
 	n, running := g.network()
 	if !running {
 		return false
 	}
-	if host == HostName {
-		return n.GatewayPort != 0 && port == n.GatewayPort
+	if host == HostName && n.GatewayPort != 0 && port == n.GatewayPort {
+		return true
 	}
+	t := engine.Traffic{Guest: g.name, Time: time.Now(), Method: method, Host: host, Port: port, Path: path}
+	if !allows(n, method, host, port, path, body) {
+		t.Refused = "not in the guest's limits"
+		g.watch(t)
+		return false
+	}
+	return g.watch(t) == nil
+}
+
+func allows(n engine.Network, method, host string, port int, path string, body bool) bool {
+	plain, _, _ := strings.Cut(path, "?")
 	return slices.ContainsFunc(n.Allow, func(e engine.Endpoint) bool {
 		return e.Host == host && e.Port == port &&
-			(e.Access == engine.Full || method == "GET" || method == "HEAD")
+			((method == "GET" || method == "HEAD") && !body || slices.Contains(e.Actions, engine.Action{Method: method, Path: plain}))
 	})
 }
 
@@ -61,6 +76,7 @@ func (g *Guest) Allowed(method, host string, port int) bool {
 type Engine struct {
 	dir      string
 	programs map[string]Program
+	watch    func(engine.Traffic) error
 
 	mu     sync.Mutex
 	guests map[string]*guest
@@ -144,7 +160,10 @@ func New(options engine.Options, programs map[string]Program) (*Engine, error) {
 	if err := os.MkdirAll(options.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	e := &Engine{dir: options.StateDir, programs: programs, guests: map[string]*guest{}}
+	e := &Engine{dir: options.StateDir, programs: programs, guests: map[string]*guest{}, watch: options.Watch}
+	if e.watch == nil {
+		e.watch = func(engine.Traffic) error { return nil }
+	}
 	// Folders already here are the guests of an engine that was closed or killed.
 	left, err := os.ReadDir(options.StateDir)
 	if err != nil {
@@ -304,7 +323,7 @@ func (e *Engine) run(ctx context.Context, g *guest, b *boot, program Program, co
 	running, end := context.WithCancel(ctx)
 	defer end()
 	defer context.AfterFunc(b.ctx, end)()
-	return program(running, &Guest{Files: g.files, network: func() (engine.Network, bool) {
+	return program(running, &Guest{Files: g.files, name: filepath.Base(g.dir), watch: e.watch, network: func() (engine.Network, bool) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		return g.state.Network, g.boot == b
@@ -482,12 +501,22 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 		return err
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	g, err := e.find(name)
 	if err != nil {
+		e.mu.Unlock()
 		return err
 	}
-	return g.set(state{Running: g.state.Running, Network: clone(network)})
+	if err = ctx.Err(); err == nil {
+		err = g.set(state{Running: g.state.Running, Network: clone(network)})
+	}
+	wait := func() {}
+	if err != nil {
+		wait = g.halt()
+		err = errors.Join(err, g.set(state{Network: g.state.Network}))
+	}
+	e.mu.Unlock()
+	wait()
+	return err
 }
 
 // find must be called with e.mu held.
@@ -526,6 +555,9 @@ func (e *Engine) free() error {
 // clone keeps a caller from changing limits through the slice it passed.
 func clone(n engine.Network) engine.Network {
 	n.Allow = slices.Clone(n.Allow)
+	for i := range n.Allow {
+		n.Allow[i].Actions = slices.Clone(n.Allow[i].Actions)
+	}
 	return n
 }
 
