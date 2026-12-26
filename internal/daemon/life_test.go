@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,8 +266,10 @@ func TestARunThatCannotGoOnStaysStopped(t *testing.T) {
 // place for a guest, and no kill or interrupt could end it.
 func TestAPatchThatNeverComesEndsNoRunLate(t *testing.T) {
 	s := newSite(t)
-	s.taking = 50 * time.Millisecond
+	s.taking = 2 * time.Second
+	var asked atomic.Int32
 	s.git = func(ctx context.Context, _ *standin.Guest, _ engine.Command) int {
+		asked.Add(1)
 		select {
 		case <-ctx.Done():
 		case <-time.After(10 * time.Second): // so that the bug fails this test alone
@@ -275,13 +278,16 @@ func TestAPatchThatNeverComesEndsNoRunLate(t *testing.T) {
 	}
 	s.start()
 	id := s.stopped()
-	if run := s.kept(id); run.Problem != "this run reached its limit of 1 steps; there is no patch: it took over 50ms to take out" || len(run.Proof) > 0 {
+	if run := s.kept(id); run.Problem != "this run reached its limit of 1 steps; there is no patch: it took over 2s to take out" || len(run.Proof) > 0 {
 		t.Errorf("the run stopped with the problem %q and needs %v", run.Problem, run.Proof)
 	}
 	// One that ended by itself has no use for its guest.
 	s.work = func(_ context.Context, a agent) int { return a.ends("Done.") }
-	s.refused("there is no patch: it took over 50ms to take out", "resume", "-steps", "5", id)
+	s.refused("there is no patch: it took over 2s to take out", "resume", "-steps", "5", id)
 	s.over(ledger.Done)
+	if asked.Load() != 2 {
+		t.Errorf("the guest's Git was asked %d times, want 2", asked.Load())
+	}
 }
 
 // Bug: kill said that the guest was gone, or could go on, when it could not be put
@@ -469,6 +475,17 @@ func TestAPatchLandsWithItsProof(t *testing.T) {
 	}
 }
 
+// interrupts is a terminal at which somebody interrupts the command once it waits.
+type interrupts struct {
+	io.Reader
+	interrupt func()
+}
+
+func (i interrupts) Read(p []byte) (int, error) {
+	i.interrupt()
+	return i.Reader.Read(p)
+}
+
 // Goal: "Failed CI goes into a new guest run". A failed check in Studio does not:
 // whoever made it looks into it.
 func TestAFailedCIStartsARunThatFixesIt(t *testing.T) {
@@ -487,12 +504,13 @@ func TestAFailedCIStartsARunThatFixesIt(t *testing.T) {
 	s.refused("the output of the failed check is missing", "proof", first, "ci", "failed")
 
 	// Bug: without redirected input the command waited, and no interrupt ended it.
-	terminal, typing := io.Pipe()
+	silent, typing := io.Pipe()
 	time.AfterFunc(10*time.Second, func() { typing.Close() }) // so that the bug fails this test alone
-	ctx, interrupt := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, interrupt := context.WithCancel(t.Context())
 	defer interrupt()
+	terminal := interrupts{silent, interrupt}
 	var said bytes.Buffer
-	if status := cli.Run(ctx, []string{"proof", "-state", s.state, first, "ci", "failed"}, nil, "", terminal, &said, &said); status != 1 || !strings.Contains(said.String(), "context deadline exceeded") {
+	if status := cli.Run(ctx, []string{"proof", "-state", s.state, first, "ci", "failed"}, nil, "", terminal, &said, &said); status != 1 || !strings.Contains(said.String(), "context canceled") {
 		t.Errorf("an interrupted proof ended with status %d and printed %q", status, said.String())
 	}
 
