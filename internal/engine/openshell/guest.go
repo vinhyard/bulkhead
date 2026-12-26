@@ -205,7 +205,8 @@ func (e *Engine) Exec(ctx context.Context, name string, command engine.Command) 
 		stopping, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
 		if err := e.Stop(stopping, name); err != nil && !errors.Is(err, engine.ErrNotFound) {
-			return 0, fmt.Errorf("a command may still run in %s: %w", name, err)
+			// Not wrapped: a slow stop must not look like the end of ctx.
+			return 0, fmt.Errorf("a command may still run in %s: %v", name, err)
 		}
 		return 0, ctx.Err()
 	}
