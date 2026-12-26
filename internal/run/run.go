@@ -140,7 +140,11 @@ func (r *Runner) Run(ctx context.Context, q Request, say func(string)) (ledger.R
 	// From here on the owner's interrupt must not leave anything behind.
 	ctx = context.WithoutCancel(ctx)
 	r.Gateway.End(id)
-	err = errors.Join(err, r.Engine.Delete(ctx, record.Guest))
+	if left := r.Engine.Delete(ctx, record.Guest); left != nil {
+		// The record still says the run is going on, so the next daemon's Recover
+		// finds the guest.
+		return record, errors.Join(err, fmt.Errorf("the guest is still there, and is deleted when the daemon starts again: %w", left))
+	}
 	return r.finish(ctx, id, ended, err)
 }
 

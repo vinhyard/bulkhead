@@ -26,11 +26,11 @@ def web(port):
     s = connect(socket.SOCK_STREAM, MAC, port)
     s.sendall(b"GET / HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n" % (MAC.encode(), port))
     answer = b""
-    while len(answer) < 4000:
-        more = s.recv(4000)
-        if not more:
-            break
-        answer += more
+    try:
+        while len(answer) < 4000 and (more := s.recv(4000)):
+            answer += more
+    except OSError:
+        pass  # an engine may keep the connection open after the whole answer
     return answer.decode("latin1")
 
 

@@ -61,7 +61,8 @@ func TestARunSurvivesReopening(t *testing.T) {
 }
 
 // Approved plan: a crashed run is started again, never resumed, and a run is
-// not landed until its stated proof passes.
+// not landed until its stated proof passes. Goal: a run's guest is deleted at its
+// end, also when the run ended at a limit.
 func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 	l, _ := openTemp(t)
 	if err := l.Add(t.Context(), newRun()); err != nil {
@@ -70,6 +71,11 @@ func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 	crashed := newRun()
 	crashed.ID = "r2"
 	if err := l.Add(t.Context(), crashed); err != nil {
+		t.Fatal(err)
+	}
+	stopped := newRun()
+	stopped.ID = "r3"
+	if err := l.Add(t.Context(), stopped); err != nil {
 		t.Fatal(err)
 	}
 	passStudio := func(r *Run) error { r.Proof[1].Passed = true; return nil }
@@ -88,6 +94,8 @@ func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 		{"land", "r1", setState(Landed), false, Landed},
 		{"crash", "r2", setState(Interrupted), false, Interrupted},
 		{"resume after a crash", "r2", setState(Running), true, Interrupted},
+		{"reach a limit", "r3", setState(Stopped), false, Stopped},
+		{"finish after a limit", "r3", setState(Done), false, Done},
 	} {
 		err := l.Update(t.Context(), step.id, step.change)
 		if step.refused != errors.Is(err, ErrRefused) || !step.refused && err != nil {
