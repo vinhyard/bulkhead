@@ -5,7 +5,8 @@ agent can reach only what its run allows, and only a patch comes back out. It is
 one Go program: a daemon that owns the runs, and a command line that talks to it.
 
 One run at a time works: a goal goes in, a patch comes back, and you can list, watch,
-stop and resume runs. Still missing are questions to you during a run.
+stop and resume runs. During a run the agent can ask you something, or ask for one more
+website.
 
 ## Run something
 
@@ -16,6 +17,7 @@ It needs a Mac with Apple silicon, about 10 GB of free disk and
 go build -o bulkhead ./cmd/bulkhead
 ./bulkhead daemon -pay plan                       # leave it running; see "Paying with a Claude plan"
 ./bulkhead run ~/code/game "Fix the failing test" # in another terminal
+./bulkhead asks                                   # what the run wants from you, if anything
 ./bulkhead review RUN                             # RUN is the name that run printed
 ./bulkhead proof RUN                              # what it still needs before it lands
 ./bulkhead land RUN
@@ -64,9 +66,11 @@ everything.
 data of yours, which every run holds; and a way to act outside. Bulkhead refuses to
 start a run with all three unless it is `attended`, where you approved each act.
 
-**A run may give up reach, but not gain any.** The guest can ask the gateway for a
-narrower profile. Only `bulkhead profile`, on the Mac, widens one. That command
-replaces what was approved before.
+**A run may give up reach, but not gain any by itself.** The guest can ask the gateway
+for a narrower profile. Only you widen one, on the Mac: with `bulkhead approve` when the
+guest asks for one more website, or with `bulkhead profile`, which replaces what was
+approved before. A sealed run that gets one website is `attended` from then on, but does
+not read the allowlist.
 
 **The allowlist** is the file `allowlist` in the state folder, one name on each line,
 at most 32 with what you approve. Without it, `fetch` reads the Python, npm and Rust
@@ -105,7 +109,7 @@ What this does not promise:
 | State | Means | Next |
 | --- | --- | --- |
 | running | its guest works | |
-| waiting | its guest waits for your answer; nothing asks yet | |
+| waiting | its guest waits for you, and its minutes stand still | `asks` |
 | stopped | it reached a limit or you stopped it; its guest is shut down | `resume` within 24 hours |
 | interrupted | the daemon or the guest ended during the run; its guest is gone | `run` it again |
 | done | it is over and its guest is gone | `review`, `proof`, `land` |
@@ -122,6 +126,68 @@ profile and what you approved. After 24 hours the guest is deleted, and what the
 **A crash ends a run.** If the daemon or the guest dies while a run is at work, nobody
 knows what state its files are in. The next daemon marks the run interrupted and deletes
 its guest. Its log stays.
+
+## What a guest may ask of you
+
+Claude Code in a guest has four tools of Bulkhead's, at the gateway's address:
+
+| Tool | Does |
+| --- | --- |
+| `ask_user` | asks you a question and waits for the answer |
+| `request_egress` | asks for one more website, or one action there, and waits for your decision |
+| `submit_result` | hands in the work: Bulkhead takes the patch out, checks it and says what is in it |
+| `propose_memory` | proposes a note for whoever works on the project next |
+
+| Command | Does |
+| --- | --- |
+| `bulkhead asks` | shows what waits for you |
+| `bulkhead approve ID` | allows one request |
+| `bulkhead deny ID` | refuses it, for the whole run; leaves a question unanswered |
+| `bulkhead answer ID "TEXT"` | answers a question |
+| `bulkhead notes RUN` | shows the notes a run proposes |
+| `bulkhead land-notes RUN` | puts them on the new branch `bulkhead-notes/RUN` of the project |
+
+A request looks like this, in `asks` and in the terminal of the run:
+
+```
+run 7k2mqx4d9a wants to read https://docs.example.com
+Until this run is over, an approval lets out:
+  reading anything at https://docs.example.com
+Even a request that only reads can carry your project's data in its address.
+The guest gives this reason:
+| I need the manual of the parser.
+Allow it with: bulkhead approve hq3v7xka
+Refuse it with: bulkhead deny hq3v7xka
+```
+
+**Bulkhead draws it, not the guest.** What an approval opens, and which files a result
+holds, is what the Mac worked out. The guest's own words stand below, and **each line of
+them starts with `| `**, also in `run` and `log`. Whatever could move the cursor or hide
+is spelled out, and such a line is at most 62 columns wide, or 79 with the date in `log`,
+since a terminal that broke it would show the rest without its mark. So believe no
+"approve" behind a `| `.
+
+**An approval is for one request of one run.** It opens the website it names and nothing
+else, and ends with the run; a stopped run that goes on still has it. There is no command
+that approves all. Asking again for what you refused brings no second request. A run may
+ask you 20 times between its start and its stop, with 4 requests waiting at once. One that
+you leave waiting for 24 hours is over, and the guest goes on without.
+
+**A tool whose definition changes is closed until you approve it.** What Claude Code reads
+about a tool steers it, so the state folder keeps the SHA-256 of each definition. After an
+update that changes one, no guest gets that tool, and `asks` shows the old and the new
+text. The first daemon with a new state folder takes the definitions it comes with.
+
+**A note changes nothing until you land it.** It is a file in `.bulkhead/notes`, in a patch
+apart from the run's own, and a run that starts from a commit with it reads it. A note
+steers every later run on the project, so read it as you read a patch.
+
+What this does not promise:
+
+- A guest can lie to you. Its reason for a website may be made up, and a website you
+  approve gets whatever the guest puts into an address.
+- Whoever runs programs as you on the Mac can approve too: the commands ask for no
+  password.
 
 ## What OpenShell does, and what Bulkhead does
 
@@ -253,7 +319,7 @@ It has no other branch, no remote, and none of the project's settings or hooks.
 Uncommitted work stays on the Mac. A Git worktree works like any other copy.
 Files kept by Git LFS arrive as their pointers.
 
-**Out:** one patch. The guest wrote it, so Bulkhead treats it as hostile. Git
+**Out:** one patch, and the notes it proposes. The guest wrote the patch, so Bulkhead treats it as hostile. Git
 never reads it: Bulkhead parses it, applies it to the files the run started from,
 and checks each result against the ID the patch gives. It refuses a patch that
 
@@ -290,8 +356,8 @@ shown, and `land` refuses it until all of that has passed:
 | `studio` | a check in Roblox Studio |
 | `mac` | a build or a check on a real Mac |
 
-Claude Code names them at the end of its work. If it names none of the three and does not
-say "none" either, the patch needs `ci`. A guest could leave out what it should name, so
+Claude Code names them when it hands in its work, or else at the end of what it says last.
+If it does neither, the patch needs `ci`. A guest could leave out what it should name, so
 `run -proof` sets what a patch needs whatever the guest says.
 
 Bulkhead cannot see these checks. Whoever makes one, a person or an agent on the Mac,
@@ -316,7 +382,7 @@ Claude Code and the model. Every engine uses the same one. OpenShell's own reque
 filter is not enough, because it never sees credential headers and cannot send
 Bulkhead's refusal.
 
-**It refuses by default.** Only `POST /v1/messages` passes, for the models in
+**It refuses by default.** Only `POST /v1/messages` passes on to the model, for the models in
 `internal/gateway/price.go`, with replies up to 32,000 tokens. The model can itself
 carry data out, so the gateway also refuses tools that run on Anthropic's side, MCP
 servers, images and documents named by address, file IDs, unknown fields that could
@@ -332,6 +398,7 @@ Bulkhead sets these in the guest:
 | --- | --- | --- |
 | `ANTHROPIC_BASE_URL` | the gateway | the gateway |
 | `ANTHROPIC_CUSTOM_HEADERS` | `x-bulkhead-run: <run token>` | the same |
+| `BULKHEAD_RUN`, for the guest's tools | the run token | the same |
 | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | `32000` | `32000` |
 | The credential | `CLAUDE_CODE_OAUTH_TOKEN`: the login token | `ANTHROPIC_API_KEY`: the run token |
 
@@ -340,7 +407,7 @@ login token has to be in the guest, and dollars are then estimates at list price
 because no bill confirms them.
 
 **It stops a run** at its dollars, steps or minutes, by default $2, 200 and 60, and
-all runs at $20 a day. Before a request goes out, the gateway sets aside the most it
+all runs at $20 a day. The time a guest waits for you does not count. Before a request goes out, the gateway sets aside the most it
 can cost; afterwards it charges what the model reported. Requests in parallel count
 together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
 counter for the exact size, which adds one round trip. Near a limit it also shortens
@@ -361,7 +428,8 @@ What the limit does not promise:
   their limit.
 - A reply that is under way is not cut off when the minutes run out.
 
-**It logs every request and reply**, and what guests do on the web, under the state folder, with credentials and run
+**It logs every request and reply**, what guests do on the web, and what they ask of you
+with what you decide, under the state folder, with credentials and run
 tokens removed. Each line holds the hash of the line before, so a changed, moved or
 missing line shows. Lines cut from the end show only against a copy of the last hash,
 which `bulkhead verify-log` prints. The log survives the program being killed, but its last
@@ -408,7 +476,7 @@ For the web, each allowed or refused request is a line with its host, method and
 | `internal/gateway/modeltest` | a stand-in model, for tests and the VM checks |
 | `internal/workspace/workspacetest` | Git for tests, and for a stand-in guest |
 | `internal/policy` | the three profiles, and the limits each stands for |
-| `internal/broker` | what it will do; no code yet |
+| `internal/broker` | the guest's four tools, their pinned definitions, and the requests that wait for you |
 | `vmcheck` | checks on real VMs, run by hand |
 
 ### Adding an engine

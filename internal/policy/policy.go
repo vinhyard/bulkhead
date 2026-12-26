@@ -38,6 +38,9 @@ type Rules struct {
 	// Approved are the websites and actions the owner approved for this run, each
 	// as "example.com" or as "POST example.com/exact/path".
 	Approved []string `json:"approved,omitempty"`
+	// NoList keeps the allowlist closed on the profile attended: this run was sealed,
+	// and the owner approved no more than Approved.
+	NoList bool `json:"no_list,omitempty"`
 }
 
 // DefaultAllowlist is what fetch may read without a list of the owner's. A site
@@ -45,6 +48,19 @@ type Rules struct {
 // here: it would pass on to a stranger what a request's address says.
 var DefaultAllowlist = []string{"developer.mozilla.org", "docs.python.org", "files.pythonhosted.org",
 	"index.crates.io", "pypi.org", "registry.npmjs.org", "static.crates.io"}
+
+// ReadsList reports whether a run with these rules may read the allowlist.
+func (r Rules) ReadsList() bool { return r.Profile != Sealed && !r.NoList }
+
+// Grant returns the rules with one more approval of the owner's, which opens
+// nothing else.
+func (r Rules) Grant(approval string) Rules {
+	to := Rules{Profile: Attended, Approved: slices.Clone(r.Approved), NoList: !r.ReadsList()}
+	if !slices.Contains(to.Approved, approval) {
+		to.Approved = append(to.Approved, approval)
+	}
+	return to
+}
 
 // Allowlist reads the owner's list, a name on each line, from the state folder.
 // Without that file it is DefaultAllowlist.
@@ -92,7 +108,7 @@ func (r Rules) Network(allowlist []string, gatewayPort int) (engine.Network, err
 		return limits, fmt.Errorf("%w: there is no profile %q; use sealed, fetch or attended", ErrRefused, r.Profile)
 	}
 	sites, acts := map[string][]engine.Action{}, false
-	if r.Profile != Sealed {
+	if r.ReadsList() {
 		for _, host := range allowlist {
 			sites[host] = nil
 		}
@@ -133,6 +149,9 @@ func (r Rules) Narrow(to Profile) (Rules, error) {
 	}
 	if to == r.Profile {
 		return r, nil
+	}
+	if to != Sealed && r.NoList {
+		return r, fmt.Errorf("%w: only the owner can let this run read the allowlist, on the Mac", ErrRefused)
 	}
 	return Rules{Profile: to}, nil
 }

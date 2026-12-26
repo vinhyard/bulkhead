@@ -17,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/broker"
 	"github.com/vinhyard/bulkhead/internal/daemon"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
@@ -171,6 +172,8 @@ func note(run ledger.Run, alive bool) string {
 		return fmt.Sprintf("%s; can go on until %s", problem, run.Kept.Local().Format(clock))
 	case live(run) && !alive:
 		return "cut off; the next daemon marks it interrupted"
+	case run.State == ledger.Waiting:
+		return "waits for you; see: bulkhead asks"
 	case run.State == ledger.Stopped:
 		return "its guest is being shut down"
 	case run.State == ledger.Interrupted:
@@ -226,13 +229,24 @@ func showLog(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			if run.Problem != "" {
 				fmt.Fprintf(stdout, "%s\n", workspace.Printable([]byte(run.Problem)))
 			}
-			fmt.Fprintf(stdout, "\n%s\n\n", workspace.Printable([]byte(run.Goal)))
+			fmt.Fprintf(stdout, "\n%s\n\n", broker.Quote(run.Goal))
 			for _, line := range lines {
-				fmt.Fprintf(stdout, "%s  %s\n", line.at.Local().Format("Jan 2 15:04:05"), line.text)
+				at := line.at.Local().Format("Jan 2 15:04:05") + "  "
+				fmt.Fprintf(stdout, "%s%s\n", at, strings.ReplaceAll(line.text, "\n", "\n"+strings.Repeat(" ", len(at))))
 			}
 			return broken
 		})
 	})
+}
+
+// guests returns text that a guest had a say in as it fits into a line. If it is too
+// long for that, instead stands there and the text in marked lines below: a terminal
+// would break the line where the guest likes.
+func guests(text, instead string) (line, below string) {
+	if len(text) <= broker.Width {
+		return text, ""
+	}
+	return instead, "\n" + broker.Quote(text)
 }
 
 // history is everything Bulkhead kept about a run, in order of time. It returns
@@ -264,19 +278,26 @@ func history(state, id string) ([]logged, error) {
 			}
 			lines = append(lines, logged{e.Time, text})
 		case gateway.Refused:
-			lines = append(lines, logged{e.Time, "refused: " + e.Reason})
+			why, below := guests(e.Reason, "")
+			lines = append(lines, logged{e.Time, "refused: " + why + below})
 		case gateway.Stopped:
 			lines = append(lines, logged{e.Time, "stopped: " + e.Reason})
 		case gateway.Web, gateway.WebRefused:
-			text := strings.TrimSpace(fmt.Sprintf("%s %s%s", e.Method, net.JoinHostPort(e.Host, strconv.Itoa(e.Port)), e.Path))
+			where, below := guests(net.JoinHostPort(e.Host, strconv.Itoa(e.Port))+e.Path, "a long address:")
+			text := strings.TrimSpace(e.Method + " " + where)
 			if e.Reason != "" {
 				text += " refused: " + e.Reason
 			}
-			lines = append(lines, logged{e.Time, text})
+			lines = append(lines, logged{e.Time, text + below})
+		case gateway.Asked, gateway.Decided:
+			// The news tells the same with the guest's words.
 		case gateway.Profile:
 			text := "may reach: " + string(e.Rules.Profile)
 			if len(e.Rules.Approved) > 0 {
 				text += " with " + strings.Join(e.Rules.Approved, ", ")
+			}
+			if e.Rules.NoList {
+				text += " and without the allowlist"
 			}
 			lines = append(lines, logged{e.Time, text + "; " + e.Reason})
 		}
@@ -347,7 +368,7 @@ func overview(ctx context.Context, state string, w io.Writer) error {
 			}
 			fmt.Fprintf(w, "\nrun %s\n", run.ID)
 			for _, line := range lines[max(0, len(lines)-12):] {
-				fmt.Fprintf(w, "%s  %s\n", line.at.Local().Format("15:04:05"), brief(line.text, 100))
+				fmt.Fprintf(w, "%s  %s\n", line.at.Local().Format("15:04:05"), brief(line.text, 68))
 			}
 		}
 		return nil

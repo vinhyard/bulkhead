@@ -12,6 +12,9 @@
 //	UNCOUNTED     fail to count this prompt's tokens
 //	CMD<<...>>    ask Claude Code to run a command, once
 //	TIMES=5       have it run the command so many times instead, one after another
+//	CALL<<NAME {...}>>
+//	              ask it to call the tool of that name with this input. With one of
+//	              these in the prompt, each CALL and CMD is a step, done in order
 //	SAY<<...>>    say this instead of the usual reply
 //	LOOP<<...>>   ask for it again and again, without end
 //	RUN=name      note the request under this name
@@ -69,6 +72,7 @@ func (m *Model) Seen() []Seen {
 
 var (
 	command = regexp.MustCompile(`(?s)(CMD|LOOP)<<(.*?)>>`)
+	step    = regexp.MustCompile(`(?s)(CMD|CALL)<<(.*?)>>`)
 	times   = regexp.MustCompile(`TIMES=(\d+)`)
 	say     = regexp.MustCompile(`(?s)SAY<<(.*?)>>`)
 	named   = regexp.MustCompile(`RUN=(\w+)`)
@@ -165,10 +169,18 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	if found := times.FindStringSubmatch(all); found != nil {
 		wanted, _ = strconv.Atoi(found[1])
 	}
+	found := command.FindStringSubmatch(all)
+	if steps := step.FindAllStringSubmatch(all, -1); steps != nil && strings.Contains(all, "CALL<<") {
+		wanted = len(steps)
+		found = steps[min(ran, wanted-1)]
+	}
 	var tool map[string]any
-	if found := command.FindStringSubmatch(all); found != nil && (ran < wanted || found[1] == "LOOP") && len(r.Tools) > 0 {
+	if found != nil && (ran < wanted || found[1] == "LOOP") && len(r.Tools) > 0 {
 		tool = map[string]any{"type": "tool_use", "id": fmt.Sprintf("toolu_%d", time.Now().UnixNano()), "name": "Bash",
 			"input": map[string]any{"command": found[2], "description": "check step"}}
+		if name, input, _ := strings.Cut(found[2], " "); found[1] == "CALL" {
+			tool["name"], tool["input"] = name, json.RawMessage(input)
+		}
 	}
 	stop := "end_turn"
 	if tool != nil {

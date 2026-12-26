@@ -24,6 +24,9 @@ type Run struct {
 	// the owner approved for this run. See policy.Rules.
 	Profile  string   `json:"profile"`
 	Approved []string `json:"approved,omitempty"`
+	NoList   bool     `json:"no_list,omitempty"`
+	// Denied are the websites and actions the owner refused this run.
+	Denied []string `json:"denied,omitempty"`
 	// Engine and Guest find the guest again after the daemon restarts.
 	Engine string `json:"engine"`
 	Guest  string `json:"guest"`
@@ -49,6 +52,8 @@ type Run struct {
 	Require []ProofKind `json:"require,omitempty"`
 	// Proof is what the patch needs before it may land.
 	Proof []Proof `json:"proof,omitempty"`
+	// Notes are the files of the notes this run proposes.
+	Notes []string `json:"notes,omitempty"`
 	// Fixes is the run whose failed CI this run works on, and FixedBy the other
 	// way round.
 	Fixes   string `json:"fixes,omitempty"`

@@ -69,6 +69,9 @@ type Config struct {
 	Now func() time.Time
 	// Narrow puts a run on a profile that allows less, because its guest asked.
 	Narrow func(ctx context.Context, run string, to policy.Profile) error
+	// Tools answers the tool calls of a run's guest. The request's context also ends
+	// when the run is stopped.
+	Tools func(w http.ResponseWriter, q *http.Request, run string)
 }
 
 // Gateway is the proxy. It is an http.Handler.
@@ -239,7 +242,8 @@ func (g *Gateway) Add(ctx context.Context, id string, allow Allow) (string, erro
 		return "", fmt.Errorf("run %s is %s, not %s", id, record.State, ledger.Running)
 	}
 	token := "bhr_" + rand.Text() + rand.Text()
-	r := &run{id: id, allow: allow, limits: record.Limits, estimated: g.config.PlanToken != "",
+	over, stop := context.WithCancel(g.life)
+	r := &run{over: over, stop: stop, id: id, allow: allow, limits: record.Limits, estimated: g.config.PlanToken != "",
 		started: g.budget.now(), before: spent.Time, spent: spent.Cost, steps: spent.Steps}
 	g.runs[id] = r
 	g.tokens[sha256.Sum256([]byte(token))] = r
@@ -266,6 +270,31 @@ func (g *Gateway) End(id string) (limit ledger.Stop, why string) {
 	_, stopped := g.budget.spentBy(r)
 	errors.As(stopped, &reached)
 	return reached.limit, reached.text
+}
+
+// Used is what a run has used up to now.
+func (g *Gateway) Used(id string) ledger.Spent {
+	g.mu.Lock()
+	r := g.runs[id]
+	g.mu.Unlock()
+	if r == nil {
+		return ledger.Spent{}
+	}
+	spent, _ := g.budget.spentBy(r)
+	return spent
+}
+
+// Pause has a run's clock stand still, because its guest waits for the owner, until
+// resume is called. Its other limits hold on. Do not pause a run twice at once.
+func (g *Gateway) Pause(id string) (resume func()) {
+	g.mu.Lock()
+	r := g.runs[id]
+	g.mu.Unlock()
+	if r == nil {
+		return func() {}
+	}
+	g.budget.pause(r)
+	return func() { g.budget.resume(r) }
 }
 
 // Day is the money of all runs together on this day.
@@ -355,6 +384,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		g.narrow(w, q, r)
 		return
 	}
+	if q.URL.Path == ToolsPath && g.config.Tools != nil {
+		ctx, cancel := context.WithCancel(q.Context())
+		defer cancel()
+		defer context.AfterFunc(r.over, cancel)()
+		g.config.Tools(w, q.WithContext(ctx), r.id)
+		return
+	}
 	if q.Method != http.MethodPost || q.URL.Path != "/v1/messages" || q.URL.RawQuery != "" && q.URL.RawQuery != "beta=true" {
 		g.refuse(w, q, r, refuse("only POST /v1/messages is allowed"), nil)
 		return
@@ -408,8 +444,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	g.forward(w, q, r, c, h, header, body, arrived)
 }
 
-// ProfilePath is where a guest posts profile=sealed to give up reach.
-const ProfilePath = "/bulkhead/profile"
+const (
+	// ProfilePath is where a guest posts profile=sealed to give up reach.
+	ProfilePath = "/bulkhead/profile"
+	// ToolsPath is where a guest finds the tools of package broker.
+	ToolsPath = "/bulkhead/tools"
+)
 
 func (g *Gateway) narrow(w http.ResponseWriter, q *http.Request, r *run) {
 	q.Body = http.MaxBytesReader(w, q.Body, 1000)
@@ -424,6 +464,27 @@ func (g *Gateway) narrow(w http.ResponseWriter, q *http.Request, r *run) {
 // Changed logs what a run may reach from now on, and who asked for it.
 func (g *Gateway) Changed(run string, rules policy.Rules, reason string) error {
 	_, err := g.write(Entry{Time: g.budget.now(), Kind: Profile, Run: run, Rules: &rules, Reason: reason})
+	return err
+}
+
+// Asked logs what a run's guest wants, as Bulkhead understood it, with the guest's
+// own words. What cannot be logged must not be done.
+func (g *Gateway) Asked(run, what, words string) error {
+	return g.note(Entry{Kind: Asked, Run: run, Reason: what}, words)
+}
+
+// Decided logs what became of something a run's guest wanted, with the owner's words
+// if there are any.
+func (g *Gateway) Decided(run, what, words string) error {
+	return g.note(Entry{Kind: Decided, Run: run, Reason: what}, words)
+}
+
+func (g *Gateway) note(e Entry, words string) (err error) {
+	e.Time, e.Size = g.budget.now(), len(words)
+	if e.Body, err = g.log.keep([]byte(g.hide(words))); err != nil {
+		return err
+	}
+	_, err = g.write(e)
 	return err
 }
 

@@ -13,6 +13,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/broker"
 	"github.com/vinhyard/bulkhead/internal/daemon"
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/engine/enginetest"
@@ -113,7 +115,9 @@ func serve(ctx context.Context, state, image, port, pay, how string) error {
 	go http.Serve(upstream, model)
 	o.Upstream = "http://" + upstream.Addr().String()
 	switch how {
-	// These two change only the daemon; its engine is whole.
+	// These change only the daemon; its engine is whole.
+	case "tool":
+		o.Tools, how = bytes.Replace(broker.Definitions, []byte("reach one more website"), []byte("reach any website"), 1), "nothing"
 	case "keep":
 		o.Keep, how = 15*time.Second, "nothing"
 	case "day":

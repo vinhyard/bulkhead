@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/vinhyard/bulkhead/internal/broker"
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
@@ -41,11 +42,14 @@ type job struct {
 	// started is true once Claude Code may have changed something in the guest.
 	started bool
 
-	rules   policy.Rules   // guarded by Runner.changing, as the next two are
+	rules   policy.Rules   // guarded by Runner.changing, as the next three are
 	list    []string       // the allowlist as it was when the owner set the rules
 	limits  engine.Network // what the rules stand for
+	denied  []string       // what the owner refused this run
 	traffic int            // guarded by Runner.mu, as the next is
 	enough  func(error)
+
+	calls calls
 }
 
 // do gets a running guest from ready and has Claude Code work in it. The caller
@@ -54,6 +58,9 @@ type job struct {
 func (j *job) do(ctx context.Context, ready func(context.Context) error) (ending, error) {
 	if j.Engine.HasInterface() {
 		go j.watchForwarding(ctx, j.cancel)
+	}
+	for _, q := range j.Tools.Changed() {
+		j.say(q.Headline() + "; see: bulkhead asks")
 	}
 	err := ready(ctx)
 	var ended ending
@@ -127,18 +134,23 @@ func (j *job) finishGoal(ctx context.Context) (ending, error) {
 	taking, enough := context.WithCancelCause(taking)
 	defer enough(nil)
 	j.onTraffic(enough)
-	if err := workspace.Collect(taking, j.Engine, j.State, j.record, projectFolder, j.secrets()...); err != nil {
+	size, err := workspace.Collect(taking, j.Engine, j.State, j.record, projectFolder, j.secrets()...)
+	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, engine.ErrNotRunning) {
 			return ending{}, err
 		}
+		// The rest can hold the guest's words, and so stands below in marked lines.
+		why := "\n" + broker.Quote(first(j.clean(err.Error()), shown))
 		if context.Cause(taking) == errTraffic {
-			err = fmt.Errorf("the guest went on after %d web requests and refused connections", maxTraffic)
+			why = fmt.Sprintf(" the guest went on after %d web requests and refused connections", maxTraffic)
 		} else if taking.Err() != nil {
-			err = fmt.Errorf("it took over %s to take out", j.Taking)
+			why = fmt.Sprintf(" it took over %s to take out", j.Taking)
 		}
 		ended.proof = nil
-		ended.problem = strings.TrimPrefix(ended.problem+"; there is no patch: "+first(j.clean(err.Error()), shown), "; ")
+		ended.problem = strings.TrimPrefix(ended.problem+"; there is no patch:"+why, "; ")
+		return ended, nil
 	}
+	j.say(patchIs(size))
 	return ended, nil
 }
 
@@ -185,12 +197,7 @@ func (j *job) work(ctx context.Context) (ending, error) {
 	}
 	news := &reader{clean: j.clean, say: j.say}
 	var said tail
-	// The gateway stops a run at its minutes only when a request comes, and a
-	// command that never ends makes none.
-	working, end := context.WithTimeoutCause(ctx, j.record.Limits.Time-j.record.Spent.Time,
-		cut{ledger.AtTime, fmt.Sprintf("this run reached its limit of %s", j.record.Limits.Time)})
-	defer end()
-	working, stop := context.WithCancelCause(working)
+	working, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	if !j.going.now(stop) {
 		j.Gateway.End(id)
@@ -198,20 +205,26 @@ func (j *job) work(ctx context.Context) (ending, error) {
 	}
 	j.started = true
 	j.onTraffic(stop)
+	go j.limitTime(working, stop)
+	endCalls := j.takeCalls(working)
 	status, err := j.Engine.Exec(working, guest, engine.Command{Args: args,
 		Stdin: strings.NewReader(login + "\n" + j.token + "\n" + goal), Stdout: news, Stderr: &said})
 	j.going.now(nil)
+	endCalls()
 	limit, why := j.Gateway.End(id)
-	result := j.clean(news.last.Result)
-	ended := ending{result: first(result, 64<<10), proof: needs(j.record.Require, result)}
+	ended := j.resultOf(news.last)
 	if err != nil {
 		var by cut
 		// Only a stop leaves the guest whole, and only if nothing else came first.
-		if j.daemon.Err() != nil || ctx.Err() != nil || !errors.As(context.Cause(working), &by) || !errors.Is(err, working.Err()) {
+		// A call that was broken off may have stopped it before the command could.
+		stopped := errors.Is(err, working.Err()) || j.calls.cutOff && errors.Is(err, engine.ErrNotRunning)
+		if j.daemon.Err() != nil || ctx.Err() != nil || !errors.As(context.Cause(working), &by) || !stopped {
 			return ending{}, err
 		}
 		ended.stop, ended.problem = by.stop, by.why
-		// The guest was stopped with the command, and its patch is still in it.
+	}
+	if err != nil || j.calls.cutOff {
+		// The guest was stopped with what it did, and its patch is still in it.
 		if err := j.Engine.Start(ctx, guest); err != nil {
 			return ending{}, err
 		}
@@ -221,11 +234,41 @@ func (j *job) work(ctx context.Context) (ending, error) {
 		ended.stop, ended.problem = limit, why
 	case ended.stop != "":
 	case news.last.Type == "":
-		ended.problem = fmt.Sprintf("Claude Code ended with status %d and no result: %s", status, last(j.clean(string(said)), shown))
+		ended.problem = fmt.Sprintf("Claude Code ended with status %d and no result:\n%s", status, broker.Quote(last(j.clean(string(said)), shown)))
 	case status != 0 || news.last.IsError:
 		ended.problem = fmt.Sprintf("Claude Code failed with status %d", status)
 	}
 	return ended, nil
+}
+
+// limitTime stops a run once its time is used up. The gateway does that only when a
+// request comes, and a command that never ends makes none. The run's own clock
+// counts, which stands still while the guest waits for the owner.
+func (j *job) limitTime(ctx context.Context, stop context.CancelCauseFunc) {
+	for {
+		left := j.record.Limits.Time - j.Gateway.Used(j.record.ID).Time
+		if left <= 0 {
+			stop(cut{ledger.AtTime, fmt.Sprintf("this run reached its limit of %s", j.record.Limits.Time)})
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(left, 100*time.Millisecond)):
+		}
+	}
+}
+
+// maxResult is how many bytes of a result are kept.
+const maxResult = 64 << 10
+
+// resultOf is what the guest handed in, or else what Claude Code said last.
+func (j *job) resultOf(last message) ending {
+	if h := j.calls.handed; h != nil {
+		return ending{result: h.summary, proof: needs(j.record.Require, h.proof)}
+	}
+	result := j.clean(last.Result)
+	return ending{result: first(result, maxResult), proof: needs(j.record.Require, says(result))}
 }
 
 // session is the ID of a run's conversation with Claude Code, which takes only a
@@ -238,22 +281,32 @@ func session(run string) string {
 
 var stated = regexp.MustCompile(`(?im)^[\s*_>#-]*proof needed[\s*_]*:(.*)$`)
 
-// needs is the proof a patch needs: what the owner asked for and what Claude Code
-// said last. If Claude Code did not say, the patch needs the project's own checks.
-func needs(asked []ledger.ProofKind, result string) []ledger.Proof {
-	words := []string{string(ledger.CI)}
-	if found := stated.FindAllStringSubmatch(result, -1); found != nil {
-		said := strings.FieldsFunc(strings.ToLower(found[len(found)-1][1]), func(r rune) bool { return !unicode.IsLetter(r) })
-		known := slices.ContainsFunc(said, func(word string) bool {
-			return word == "none" || slices.Contains(ledger.ProofKinds, ledger.ProofKind(word))
-		})
-		if known {
-			words = said
-		}
+// says is the proof that Claude Code said last a patch needs. If it did not say,
+// that is the project's own checks.
+func says(result string) []ledger.ProofKind {
+	found := stated.FindAllStringSubmatch(result, -1)
+	if found == nil {
+		return []ledger.ProofKind{ledger.CI}
 	}
+	var kinds []ledger.ProofKind
+	none := false
+	for _, word := range strings.FieldsFunc(strings.ToLower(found[len(found)-1][1]), func(r rune) bool { return !unicode.IsLetter(r) }) {
+		if kind := ledger.ProofKind(word); slices.Contains(ledger.ProofKinds, kind) {
+			kinds = append(kinds, kind)
+		}
+		none = none || word == "none"
+	}
+	if kinds == nil && !none {
+		return []ledger.ProofKind{ledger.CI}
+	}
+	return kinds
+}
+
+// needs is the proof a patch needs: what the owner asked for and what the guest said.
+func needs(asked, said []ledger.ProofKind) []ledger.Proof {
 	needed := []ledger.Proof{}
 	for _, kind := range ledger.ProofKinds {
-		if slices.Contains(asked, kind) || slices.Contains(words, string(kind)) {
+		if slices.Contains(asked, kind) || slices.Contains(said, kind) {
 			needed = append(needed, ledger.Proof{Kind: kind})
 		}
 	}
@@ -329,11 +382,11 @@ func (r *reader) read(line []byte) {
 	}
 }
 
-// tell passes on the first line of what Claude Code said.
+// tell passes on the first line of what Claude Code said, marked as the guest's.
 func (r *reader) tell(text string) {
 	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
 	if line != "" {
-		r.say(first(r.clean(line), 300))
+		r.say(broker.Quote(first(r.clean(line), 300)))
 	}
 }
 

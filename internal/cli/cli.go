@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/broker"
 	"github.com/vinhyard/bulkhead/internal/daemon"
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
@@ -57,6 +58,13 @@ const usage = `usage: bulkhead <command>
   resume RUN                have a stopped run go on where it was
     -dollars, -steps, -minutes
                             new limits, counted from the run's first start
+  asks                      show what waits for you: what the run asks for, and tools
+                            whose definition changed
+  approve ID                allow one of these: a website or an action until the run
+                            is over, or a tool as it is now
+  deny ID                   refuse a website or an action for the whole run, or leave
+                            a question unanswered
+  answer ID "TEXT"          answer a question
   profile RUN PROFILE [APPROVAL ...]
                             put a run that is going on on another profile, with
                             these approvals and no others
@@ -67,6 +75,8 @@ const usage = `usage: bulkhead <command>
                             say what came of a check; a failed ci reads the check's
                             output from standard input and starts a run that fixes it
   land RUN                  put a run's patch on a new branch of its project
+  notes RUN                 show the notes a run proposes for whoever comes after it
+  land-notes RUN            put them on a new branch of the project
   verify-log                check that nobody changed the gateway's log
 
 Every command but version and engines takes -state FOLDER before its arguments,
@@ -110,7 +120,11 @@ func Run(ctx context.Context, args []string, engines engine.Set, madeFor string,
 		return changeProfile(ctx, rest, stdout, stderr)
 	case "verify-log":
 		return verifyLog(rest, stdout, stderr)
-	case "review", "land":
+	case "asks":
+		return asks(ctx, rest, stdout, stderr)
+	case "approve", "deny", "answer":
+		return decide(ctx, run.Does(command), rest, stdout, stderr)
+	case "review", "land", "notes", "land-notes":
 		return runPatch(ctx, command, rest, stdout, stderr)
 	case "version", "engines":
 		if len(rest) > 0 {
@@ -250,7 +264,7 @@ func report(done ledger.Run, err error, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	if done.Result != "" {
-		fmt.Fprintf(stdout, "%s\n\n", done.Result)
+		fmt.Fprintf(stdout, "%s\n\n", broker.Quote(done.Result))
 	}
 	if done.State == ledger.Stopped {
 		raise := ""
@@ -258,13 +272,13 @@ func report(done ledger.Run, err error, stdout, stderr io.Writer) int {
 		case ledger.AtCost, ledger.AtSteps, ledger.AtTime:
 			raise = fmt.Sprintf("-%s MORE ", done.Stop)
 		}
-		fmt.Fprintf(stdout, "run %s is stopped after %d steps and %s; until %s it can go on with: bulkhead resume %s%s\nread what it did so far with: bulkhead review %s\n",
-			done.ID, done.Spent.Steps, spent(done), done.Kept.Local().Format(clock), raise, done.ID, done.ID)
+		fmt.Fprintf(stdout, "run %s is stopped after %d steps and %s; until %s it can go on with: bulkhead resume %s%s\nread what it did so far with: bulkhead review %s\n%s",
+			done.ID, done.Spent.Steps, spent(done), done.Kept.Local().Format(clock), raise, done.ID, done.ID, notesNote(done))
 		fmt.Fprintf(stderr, "bulkhead: %s\n", done.Problem)
 		return exitFailed
 	}
-	fmt.Fprintf(stdout, "run %s is over; it took %d steps and %s\nread its patch with: bulkhead review %s\n",
-		done.ID, done.Spent.Steps, spent(done), done.ID)
+	fmt.Fprintf(stdout, "run %s is over; it took %d steps and %s\nread its patch with: bulkhead review %s\n%s",
+		done.ID, done.Spent.Steps, spent(done), done.ID, notesNote(done))
 	if left := proofNote(done); left != "" {
 		fmt.Fprintf(stdout, "it %s; see: bulkhead proof %s\n", left, done.ID)
 	}
@@ -273,6 +287,14 @@ func report(done ledger.Run, err error, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	return exitOK
+}
+
+// notesNote says that a run proposes notes, which are not in its patch.
+func notesNote(run ledger.Run) string {
+	if len(run.Notes) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("it proposes notes too, %d in all; read them with: bulkhead notes %s\n", len(run.Notes), run.ID)
 }
 
 // kill stops a run, or ends one that is stopped.
@@ -328,18 +350,24 @@ func changeProfile(ctx context.Context, args []string, stdout, stderr io.Writer)
 	return exitOK
 }
 
-// runPatch runs review or land.
+// runPatch shows or lands what a run hands over: its patch or its notes.
 func runPatch(ctx context.Context, command string, args []string, stdout, stderr io.Writer) int {
 	return runCommand(command, args, stderr, "one run", 1, nil, func(state string, args []string) error {
 		return withRecords(state, func(records *ledger.Ledger) error {
-			if command == "review" {
+			what, land := "run "+args[0]+" is", workspace.Land
+			switch command {
+			case "review":
 				return review(ctx, records, state, args[0], stdout)
+			case "notes":
+				return workspace.ReviewNotes(ctx, records, state, args[0], stdout)
+			case "land-notes":
+				what, land = "the notes of run "+args[0]+" are", workspace.LandNotes
 			}
-			branch, err := workspace.Land(ctx, records, state, args[0])
+			branch, err := land(ctx, records, state, args[0])
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(stdout, "run %s is on the new branch %s; no working copy was changed\n", args[0], branch)
+			fmt.Fprintf(stdout, "%s on the new branch %s; no working copy was changed\n", what, branch)
 			return nil
 		})
 	})
@@ -353,6 +381,7 @@ func review(ctx context.Context, records *ledger.Ledger, state, id string, stdou
 	if left := proofNote(run); err == nil && left != "" {
 		fmt.Fprintf(stdout, "\nThis patch %s\n", left)
 	}
+	fmt.Fprint(stdout, notesNote(run))
 	return err
 }
 

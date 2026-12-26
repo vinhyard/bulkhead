@@ -39,6 +39,10 @@ const (
 	WebRefused Kind = "web-refused"
 	// Profile is a change of what a run may reach, logged before it holds.
 	Profile Kind = "profile"
+	// Asked is what a guest wanted of Bulkhead or its owner, and Decided what became
+	// of that. Their bodies hold the words of the guest and of the owner.
+	Asked   Kind = "asked"
+	Decided Kind = "decided"
 )
 
 // Entry is one line of the log. Seq counts from 1, and Prev is the SHA-256 of

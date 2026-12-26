@@ -62,32 +62,47 @@ type checked struct {
 
 // check holds a patch to every rule. The caller must close what it returns.
 func (p *Project) check(ctx context.Context, base string, patch []byte) (*checked, error) {
-	folder, err := os.MkdirTemp("", "bulkhead-patch-")
+	c, err := p.scratch(base)
 	if err != nil {
 		return nil, err
 	}
-	c := &checked{project: p, base: base, folder: folder, scratch: git{dir: filepath.Join(folder, "git")}}
 	if err := c.apply(ctx, patch); err != nil {
 		return nil, errors.Join(err, c.close())
 	}
 	return c, nil
 }
 
+// scratch makes the place where a patch is applied. The caller must close it.
+func (p *Project) scratch(base string) (*checked, error) {
+	folder, err := os.MkdirTemp("", "bulkhead-patch-")
+	return &checked{project: p, base: base, folder: folder, scratch: git{dir: filepath.Join(folder, "git")}}, err
+}
+
 func (c *checked) close() error { return os.RemoveAll(c.folder) }
 
 func (c *checked) apply(ctx context.Context, patch []byte) error {
-	owner := c.project.git()
-	before, err := owner.files(ctx, c.base)
+	before, err := c.project.git().files(ctx, c.base)
 	if err != nil {
 		return err
 	}
-	read := func(id string) ([]byte, error) {
-		contents, err := owner.blobs(ctx, id)
-		return contents[id], err
-	}
-	if c.changes, err = parse(patch, before, read); err != nil {
+	if c.changes, err = parse(patch, before, c.read(ctx)); err != nil {
 		return err
 	}
+	return c.hold(ctx, before)
+}
+
+// read returns a function that reads the project's own files.
+func (c *checked) read(ctx context.Context) func(id string) ([]byte, error) {
+	return func(id string) ([]byte, error) {
+		contents, err := c.project.git().blobs(ctx, id)
+		return contents[id], err
+	}
+}
+
+// hold holds the changes to every rule and makes the finished files. before is the
+// project without them.
+func (c *checked) hold(ctx context.Context, before tree) error {
+	owner := c.project.git()
 	order(c.changes)
 
 	targets := map[entry]string{}
@@ -117,7 +132,7 @@ func (c *checked) apply(ctx context.Context, patch []byte) error {
 	}
 	err = checkChanges(before, after, c.changes, key,
 		func(link entry) string { return targets[link] },
-		func(old entry) ([]byte, error) { return read(old.id) })
+		func(old entry) ([]byte, error) { return c.read(ctx)(old.id) })
 	if err != nil {
 		return err
 	}
@@ -205,6 +220,28 @@ func (c *checked) store(ctx context.Context, after tree) error {
 		return refuse("Git keeps %d files of it, not %d", len(stored), len(after))
 	}
 	return nil
+}
+
+// Size is what a patch comes to, worked out on the Mac.
+type Size struct {
+	// Files say what happens to each file, safe to show. The kinds of change that
+	// can run by themselves come first.
+	Files []string
+	Bytes int // of the patch
+}
+
+func (c *checked) size(patch []byte) Size {
+	s := Size{Bytes: len(patch)}
+	for _, change := range c.changes {
+		what := "changed"
+		if change.old == (entry{}) {
+			what = "new"
+		} else if change.new == (entry{}) {
+			what = "removed"
+		}
+		s.Files = append(s.Files, fmt.Sprintf("%-8s %s", what, Printable([]byte(change.path))))
+	}
+	return s
 }
 
 // show writes the whole diff to w, with the changes that can run by themselves

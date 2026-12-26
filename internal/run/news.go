@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// News is one line about a run: what Bulkhead did, or what Claude Code said or
-// ran. It is safe to show in a terminal.
+// News is what Bulkhead did for a run, in one or more lines, or what Claude Code said
+// or ran, in lines with broker.Mark. It is safe to show in a terminal.
 type News struct {
 	Time time.Time `json:"time"`
 	Text string    `json:"text"`
@@ -78,10 +78,14 @@ func (j *job) keepNews(say func(string)) (close func()) {
 		size = maxNews
 	}
 	var mu sync.Mutex
+	closed := false
 	j.say = func(text string) {
-		say(text)
 		mu.Lock()
 		defer mu.Unlock()
+		if closed { // the owner decided something as the run ended
+			return
+		}
+		say(text)
 		if size >= maxNews {
 			return
 		}
@@ -94,6 +98,9 @@ func (j *job) keepNews(say func(string)) (close func()) {
 		}
 	}
 	return func() {
+		mu.Lock()
+		defer mu.Unlock()
+		closed = true
 		if file != nil {
 			file.Close()
 		}

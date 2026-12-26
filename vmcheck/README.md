@@ -7,10 +7,11 @@ when `CI` is set. Unlike the project's tests, these may run on the owner's Mac.
 
 ```sh
 brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead
-vmcheck/run.py                # about 31 minutes, 10 of them check 5; longer the first time
+vmcheck/run.py                # about 39 minutes, 10 of them check 5; longer the first time
 vmcheck/run.py --only-gate    # check 6 alone, about a minute
 vmcheck/run.py --only-guest   # check 7 alone, about 10 minutes
 vmcheck/run.py --only-runs    # check 8 alone, about 5 minutes
+vmcheck/run.py --only-asks    # check 9 alone, about 8 minutes
 ```
 
 It needs Apple silicon, Python 3.9 or later, 2 GB of memory for the guest and
@@ -28,6 +29,7 @@ real credential: a stand-in model answers Claude Code.
 | 6 the gateway | see below |
 | 7 whole runs | see below |
 | 8 stopping and resuming runs | see below |
+| 9 what a guest may ask | see below |
 
 Check 5 also reports macOS's memory pressure. It does not judge it, because the
 pressure was high with no guest running too.
@@ -98,7 +100,8 @@ Check 7 runs the real daemon and command line with a stand-in model. It passes w
 Bulkhead runs one guest at a time and OpenShell gives a guest no network interface, so
 there is no second guest to try to reach.
 
-The profiles are tried on example.com and example.org, which get a few small requests.
+The profiles and check 9 are tried on example.com, example.org and example.net, which get
+a few small requests.
 
 Check 8 also runs the real daemon and command line with a stand-in model. It passes when
 
@@ -117,14 +120,36 @@ Check 8 also runs the real daemon and command line with a stand-in model. It pas
 - runs that never end stay within the day's limit together, also after the daemon
   started again, and of two started at once only one gets a guest.
 
-No request goes to Anthropic, so checks 6 to 8 do not show that Anthropic accepts
+Check 9 runs them too, and has the stand-in model use Bulkhead's tools. It passes when
+
+- a run that asks for two new websites reaches the one that was approved, and not the
+  one that was denied, a third, or the approved one with a POST; the next run reaches
+  none of them;
+- `asks` names the website and what an approval opens, a denied one is not asked for
+  again, and a pattern of websites never reaches the owner;
+- approving nothing, "all", `*`, the run or a website, or two requests at once, is
+  refused and opens nothing;
+- a question, a reason and a last message with escape codes, copies of a prompt and lines
+  that a terminal would break stand in marked lines of at most 80 columns in `asks`,
+  `run` and `log`;
+- a question stays open for five and a half minutes in a run of two, whose time stands
+  still, and the guest gets the very answer that was typed;
+- a result is shown with its real files and size, whatever the guest says about it, and
+  one with a link out of the project is refused and handed in again;
+- a note reaches the project only with `land-notes`, as one file on a branch of its own,
+  and the next run reads it there;
+- a tool with another definition than the approved one is not in Claude Code's list and
+  cannot be called past it, until its approval, which also holds after the daemon started
+  again and covers no other text.
+
+No request goes to Anthropic, so checks 6 to 9 do not show that Anthropic accepts
 what the gateway forwards.
 
 `run.py` prints one line for each check and ends with status 0 if all passed, 1 if
 one failed and 2 if it could not start. Every single try is in
 `vmcheck-results.jsonl`.
 
-`run.py --minutes 0` skips check 5 and takes about 18 minutes.
+`run.py --minutes 0` skips check 5 and takes about 26 minutes.
 
 It keeps its state in a new folder in `/tmp`, and removes that folder, its guests
 and its processes when it ends. Downloads stay in

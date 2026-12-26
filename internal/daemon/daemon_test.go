@@ -134,6 +134,8 @@ type site struct {
 	keep time.Duration
 	// taking is how long a patch may take; zero means as always.
 	taking time.Duration
+	// tools are the definitions of the guests' tools; nil means as always.
+	tools []byte
 	// input is what the next command reads from standard input.
 	input string
 	// resumed is true once a run was told to go on: its guest is not new.
@@ -240,7 +242,7 @@ func (g guests) Stop(ctx context.Context, name string) error {
 func (s *site) start() {
 	s.t.Helper()
 	model := &modeltest.Model{Header: "Authorization", Value: "Bearer " + planToken}
-	o := daemon.Options{Engine: "stand-in", State: s.state, PlanToken: planToken, Day: gateway.DefaultDay, Keep: s.keep, Taking: s.taking,
+	o := daemon.Options{Engine: "stand-in", State: s.state, PlanToken: planToken, Day: gateway.DefaultDay, Keep: s.keep, Taking: s.taking, Tools: s.tools,
 		Image: func(context.Context) (string, error) { return "none", nil },
 		Forwarding: func() (bool, error) {
 			if !s.withInterface {
@@ -271,6 +273,7 @@ func (s *site) start() {
 		cancel()
 		s.t.Fatal(err)
 	}
+	go io.Copy(io.Discard, ready)
 	stopped := false
 	s.stop = func() {
 		if stopped {

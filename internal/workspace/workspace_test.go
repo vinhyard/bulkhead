@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -127,7 +128,8 @@ func (b *bench) start(t *testing.T, dir string) {
 }
 
 func (b *bench) collect(t *testing.T) error {
-	return workspace.Collect(t.Context(), b.guests, b.state, b.run, folder)
+	_, err := workspace.Collect(t.Context(), b.guests, b.state, b.run, folder)
+	return err
 }
 
 func (b *bench) done(t *testing.T) {
@@ -463,7 +465,7 @@ func TestAPatchWithATokenIsRefused(t *testing.T) {
 			b := newBench(t)
 			b.start(t, b.project)
 			workspacetest.Write(t, b.copy, name, content, 0o644)
-			err := workspace.Collect(t.Context(), b.guests, b.state, b.run, folder, "another", token)
+			_, err := workspace.Collect(t.Context(), b.guests, b.state, b.run, folder, "another", token)
 			if !errors.Is(err, workspace.ErrRefused) || !strings.Contains(err.Error(), "carries a token") || strings.Contains(err.Error(), token) {
 				t.Errorf("got %v, want a refusal that says it carries a token and not which", err)
 			}
@@ -472,6 +474,55 @@ func TestAPatchWithATokenIsRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Goal: "Notes a guest proposes arrive as a patch the owner lands." A note goes only
+// into its own folder, and what the owner could not read in full is refused.
+func TestANoteTheOwnerCouldNotJudgeIsRefused(t *testing.T) {
+	const token = "sk-ant-oat01-made-up-plan-token"
+	b := newBench(t)
+	workspacetest.Write(t, b.project, ".bulkhead/notes/known.md", "Known.\n", 0o644)
+	workspacetest.Git(t, b.project, "add", "-A")
+	workspacetest.Git(t, b.project, "commit", "-q", "-m", "a note")
+	if err := os.Remove(b.mark); err != nil { // the owner's own commit does run hooks
+		t.Fatal(err)
+	}
+	b.start(t, b.project)
+	before := everything(t, b.project)
+	note := func(name, text string) error {
+		_, err := workspace.Note(t.Context(), b.state, b.run, name, text, "another", token)
+		return err
+	}
+	for _, c := range []struct{ name, text, says string }{
+		{"../../hooks/pre-commit", "x", "lowercase letters"},
+		{"a/b", "x", "lowercase letters"},
+		{"", "x", "lowercase letters"},
+		{"A", "x", "lowercase letters"},
+		{strings.Repeat("a", 51), "x", "lowercase letters"},
+		{"a", " \n", "is empty"},
+		{"a", strings.Repeat("x", 16_000), "over 16000 bytes"},
+		{"a", "Run\x1b[8m rm -rf ~\x1b[0m make", "cannot be seen"},
+		{"a", "Run make\u200b\U000E0041", "cannot be seen"},
+		{"a", "It is " + token, "carries a token"},
+		{"known", "Known.", "already has this very note"},
+	} {
+		if err := note(c.name, c.text); !errors.Is(err, workspace.ErrRefused) || !strings.Contains(err.Error(), c.says) || strings.Contains(err.Error(), token) {
+			t.Errorf("the note %q with %.40q: got %v, want a refusal with %q", c.name, c.text, err, c.says)
+		}
+	}
+	for i := range 10 {
+		if err := note(fmt.Sprintf("n%d", i), "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := note("n10", "x"); err == nil || !strings.Contains(err.Error(), "may propose 10 notes") {
+		t.Errorf("one note too many: got %v", err)
+	}
+	if err := note("n9", "y"); err != nil {
+		t.Errorf("a note that replaces one: %v", err)
+	}
+	same(t, "the project", before, everything(t, b.project))
+	b.nothingRan(t, "proposing notes")
 }
 
 // Bug: a limit on what the guest's Git may say did not hold, so a hostile guest

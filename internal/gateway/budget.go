@@ -29,8 +29,11 @@ type run struct {
 	estimated bool
 	started   time.Time     // when this gateway began to serve it
 	before    time.Duration // the time it had used by then
+	over      context.Context
+	stop      context.CancelFunc // ends over, once the run takes no more requests
 
 	// Guarded by budget.mu.
+	paused   time.Time // since when its clock stands still; zero while it runs
 	spent    ledger.MicroUSD
 	held     ledger.MicroUSD
 	steps    int
@@ -53,10 +56,32 @@ type run struct {
 }
 
 func (r *run) time(now time.Time) time.Duration {
+	return r.before + r.until(now).Sub(r.started)
+}
+
+// until is now, or when the run's clock stopped before that.
+func (r *run) until(now time.Time) time.Time {
 	if r.stopped != nil {
 		now = r.ended
 	}
-	return r.before + now.Sub(r.started)
+	if !r.paused.IsZero() && r.paused.Before(now) {
+		now = r.paused
+	}
+	return now
+}
+
+func (b *budget) pause(r *run) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r.paused = b.now()
+}
+
+func (b *budget) resume(r *run) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	stood := r.until(b.now())
+	r.paused = time.Time{}
+	r.started = r.started.Add(r.until(b.now()).Sub(stood))
 }
 
 // trouble is why a request was not sent although nothing is wrong with it. The
@@ -256,6 +281,7 @@ func (b *budget) wake() {
 // stop ends a run at a limit. b.mu must be held.
 func (b *budget) stop(r *run, limit ledger.Stop, format string, args ...any) error {
 	r.stopped, r.ended = limitError{limit, fmt.Sprintf(format, args...)}, b.now()
+	r.stop()
 	b.wake()
 	return r.stopped
 }
@@ -267,6 +293,7 @@ func (b *budget) end(r *run, why error) {
 	defer b.mu.Unlock()
 	if r.stopped == nil {
 		r.stopped, r.ended = why, b.now()
+		r.stop()
 	}
 	b.wake()
 }

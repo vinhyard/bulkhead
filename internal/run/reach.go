@@ -22,10 +22,10 @@ const maxTraffic = 10_000
 
 var errTraffic = cut{ledger.AtTraffic, fmt.Sprintf("this run was stopped after %d web requests and refused connections", maxTraffic)}
 
-// allowlist reads what the owner lets a run on this profile read. A mistake in the
+// allowlist reads what the owner lets a run with these rules read. A mistake in the
 // file must not keep a run from being sealed, which reads nothing.
-func (r *Runner) allowlist(profile policy.Profile) ([]string, error) {
-	if profile == policy.Sealed {
+func (r *Runner) allowlist(rules policy.Rules) ([]string, error) {
+	if !rules.ReadsList() {
 		return nil, nil
 	}
 	return policy.Allowlist(r.State)
@@ -65,7 +65,7 @@ func (r *Runner) Watch(t engine.Traffic) error {
 // request of a guest may lead here.
 func (r *Runner) Change(ctx context.Context, id string, rules policy.Rules) error {
 	return r.change(ctx, id, "the owner asked for it", func(*job) (policy.Rules, []string, error) {
-		list, err := r.allowlist(rules.Profile)
+		list, err := r.allowlist(rules)
 		return rules, list, err
 	})
 }
@@ -84,11 +84,9 @@ func (r *Runner) Narrow(ctx context.Context, id string, to policy.Profile) error
 func (r *Runner) change(ctx context.Context, id, reason string, to func(*job) (policy.Rules, []string, error)) error {
 	r.changing.Lock()
 	defer r.changing.Unlock()
-	r.mu.Lock()
-	j := r.live
-	r.mu.Unlock()
-	if j == nil || j.record.ID != id {
-		return fmt.Errorf("run %s is not going on", id)
+	j, err := r.at(id)
+	if err != nil {
+		return err
 	}
 	rules, list, err := to(j)
 	if err != nil {
@@ -116,7 +114,7 @@ func (r *Runner) change(ctx context.Context, id, reason string, to func(*job) (p
 	}
 	j.rules, j.list, j.limits = rules, list, limits
 	return r.Records.Update(ctx, id, func(record *ledger.Run) error {
-		record.Profile, record.Approved = string(rules.Profile), rules.Approved
+		record.Profile, record.Approved, record.NoList = string(rules.Profile), rules.Approved, rules.NoList
 		return nil
 	})
 }
