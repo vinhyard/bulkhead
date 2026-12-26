@@ -830,11 +830,6 @@ func TestAGuestGainsNothingFromANewAllowlist(t *testing.T) {
 		if (web{"GET", "newer.example.com", "/", false}).sent(a) {
 			t.Error("a narrower profile gave the guest a site it did not have")
 		}
-		s.allowlist("https://not-a-name/\n")
-		if status := a.narrows(t, "sealed"); status != http.StatusOK {
-			t.Errorf("with a mistake in the allowlist, a guest that asks for sealed gets status %d", status)
-		}
-		reads("sealed", false, false)
 		return a.ends("Done.")
 	}
 	s.start()
@@ -848,9 +843,39 @@ func TestAGuestGainsNothingFromANewAllowlist(t *testing.T) {
 		}
 	}
 	want := "profile fetch []: the run starts\nprofile attended []: the owner asked for it\n" +
-		"profile fetch []: the guest asked for it\nprofile sealed []: the guest asked for it"
+		"profile fetch []: the guest asked for it"
 	if got := strings.Join(profiles, "\n"); got != want {
 		t.Errorf("the log says\n%s\nwant\n%s", got, want)
+	}
+}
+
+// Bug: a mistake in the allowlist kept the owner from sealing a run, which reads
+// nothing on the list.
+func TestAMistakeInTheAllowlistKeepsNoRunFromSealed(t *testing.T) {
+	s := newSite(t)
+	s.allowlist("docs.example.com\n")
+	read := web{"GET", "docs.example.com", "/", false}
+	s.work = func(_ context.Context, a agent) int {
+		s.allowlist("https://not-a-name/\n")
+		id := s.records()[0].ID
+		if status, said := s.bulkhead(t.Context(), "profile", id, "attended"); status != 1 {
+			t.Errorf("the mistake does not matter to attended: status %d, printed %q", status, said)
+		}
+		if status, said := s.bulkhead(t.Context(), "profile", id, "sealed"); status != 0 {
+			t.Errorf("the owner seals it: status %d, printed %q", status, said)
+		}
+		if read.sent(a) {
+			t.Error("the sealed run still reads a website")
+		}
+		return a.ends("Done.")
+	}
+	s.start()
+	if status, said := s.bulkhead(t.Context(), "run", "-profile", "fetch", s.project, "Look around"); status != 0 {
+		t.Errorf("status %d, printed %q", status, said)
+	}
+	s.work = func(_ context.Context, a agent) int { return a.ends("Done.") }
+	if status, said := s.bulkhead(t.Context(), "run", s.project, "Look around"); status != 0 {
+		t.Errorf("a run that starts sealed: status %d, printed %q", status, said)
 	}
 }
 
