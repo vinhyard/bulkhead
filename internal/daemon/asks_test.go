@@ -213,8 +213,9 @@ Refuse it with: bulkhead deny ` + ids[0] + "\n"
 	s.refused("no request", "approve", ids[0])
 
 	ids, shown = s.waiting(1)
+	// The last line is too long for a terminal, so Bulkhead breaks it itself.
 	for _, want := range []string{"wants to send POST requests to https://issues.example.org\n",
-		"\n  reading anything at https://issues.example.org\n  POST requests with any content to https://issues.example.org/new\n"} {
+		"\n  reading anything at https://issues.example.org\n  POST requests with any content to \n    https://issues.example.org/new\n"} {
 		if !strings.Contains(shown, want) {
 			t.Errorf("asks does not show %q:\n%s", want, shown)
 		}
