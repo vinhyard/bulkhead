@@ -109,10 +109,20 @@ class Check:
         return os.listdir(self.state + "/engine/os/sandboxes")
 
     def go(self, goal, *options, project=None):
-        """Start bulkhead run. Everything it says ends up in one file."""
-        with open(self.dir + "/said", "w") as said:
-            return subprocess.Popen([self.bin + "/bulkhead", "run", "-state", self.state, *options, project or self.project, goal],
-                                    stdout=said, stderr=said)
+        """Start bulkhead run."""
+        return self.begin("run", *options, project or self.project, goal)
+
+    def begin(self, command, *args, input=""):
+        """Start a command. Everything it says ends up in one file."""
+        with open(self.dir + "/said", "w") as said, tempfile.TemporaryFile("w+") as given:
+            given.write(input)
+            given.seek(0)
+            return subprocess.Popen([self.bin + "/bulkhead", command, "-state", self.state, *args],
+                                    stdin=given, stdout=said, stderr=said)
+
+    def bulkhead(self, command, *args):
+        """Run a command that must succeed, and return what it prints."""
+        return output(self.bin + "/bulkhead", command, "-state", self.state, *args)
 
     def said(self):
         with open(self.dir + "/said") as f:
@@ -124,10 +134,12 @@ class Check:
         self.note(goal=goal, status=status, said=said)
         return status, said
 
-    def working(self):
+    def working(self, goal="CMD<<sleep 110>>", command="sleep"):
         """Start a job that only waits, and return once it does."""
-        job = self.go("CMD<<sleep 110>>")
-        until(90, "the job did not start", lambda: "> Bash sleep" in self.said() or job.poll() is not None)
+        return self.waits(self.go(goal), command)
+
+    def waits(self, job, command="sleep"):
+        until(90, "the job did not start", lambda: "> Bash " + command in self.said() or job.poll() is not None)
         time.sleep(1)
         if job.poll() is not None:
             raise RuntimeError("the job did not wait:\n" + self.said())
@@ -143,10 +155,14 @@ class Check:
             return sorted((json.loads(row[0]) for row in db.execute("SELECT record FROM runs")), key=lambda r: r["created"])
 
     def land(self, said):
-        """Land the run and return what its branch holds, by file name."""
-        id = re.search(r"^run (\w+) is over", said, re.M)[1]
-        shown = output(self.bin + "/bulkhead", "review", "-state", self.state, id)
-        output(self.bin + "/bulkhead", "land", "-state", self.state, id)
+        """Land the run and return what its branch holds, by file name. The
+        stand-in model does not say what proof a patch needs, so it needs CI."""
+        id, ended = re.search(r"^run (\w+) is (over|stopped)", said, re.M).groups()
+        if ended == "stopped":
+            self.bulkhead("kill", id)
+        shown = self.bulkhead("review", id)
+        self.bulkhead("proof", id, "ci", "passed")
+        self.bulkhead("land", id)
         names = self.git("ls-tree", "-r", "--name-only", "bulkhead/" + id).split()
         return shown, {name: self.git("show", "bulkhead/%s:%s" % (id, name)) for name in names}
 
@@ -276,8 +292,8 @@ class Check:
         # The other process has left the job's session, as a server started by a
         # job does.
         status, said = self.goal("CMD<<echo half > half.txt; setsid sleep 110 & sleep 110>>", "-minutes", "0.5")
-        _, files = self.land(said) if "is over" in said else ("", {})
-        self.result(status == 1 and "it was stopped at its 30s" in said and files.get("half.txt") == "half\n" and not self.guests(),
+        _, files = self.land(said) if "is stopped" in said else ("", {})
+        self.result(status == 1 and "this run reached its limit of 30s" in said and files.get("half.txt") == "half\n" and not self.guests(),
                     "a run stopped at its minutes keeps its patch", said.strip().splitlines()[-1])
 
         job = self.working()
@@ -289,9 +305,12 @@ class Check:
                     "guest's disk included, and every command line are free of it" % (size / 1e9))
         job.send_signal(signal.SIGINT)
         status = job.wait(20)
-        until(30, "the guest stayed after an interrupt", lambda: not self.guests())
-        until(10, "the interrupted run has no end", lambda: self.records()[-1]["state"] == "interrupted")
-        self.result(status == 1, "an interrupted run leaves no guest", "exit %d: %s" % (status, self.said().strip().splitlines()[-1]))
+        until(60, "the interrupted run did not stop", lambda: self.records()[-1].get("kept"))
+        kept = len(self.guests())
+        self.bulkhead("kill", self.records()[-1]["id"])
+        self.result(status == 1 and kept == 1 and not self.guests() and self.records()[-1]["state"] == "done",
+                    "an interrupted command stops its run", "exit %d: %s; the guest was kept until the run was ended for good" % (
+                        status, self.said().strip().splitlines()[-1]))
 
     def kill(self):
         job = self.working()

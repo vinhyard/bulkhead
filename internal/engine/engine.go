@@ -109,8 +109,9 @@ type Engine interface {
 	// so cleaning up after a crash can repeat.
 	Delete(ctx context.Context, name string) error
 
-	// SetNetwork replaces a guest's network limits. They hold when it returns,
-	// and stay through Stop and Start.
+	// SetNetwork replaces the network limits of a guest, running or stopped. They
+	// hold when it returns, and stay through Stop and Start: a stopped guest must
+	// not run under its old ones for a moment once it starts.
 	SetNetwork(ctx context.Context, name string, network Network) error
 
 	// Close stops every running guest, as Stop does, and ends every program the

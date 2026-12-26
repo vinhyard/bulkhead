@@ -11,6 +11,8 @@
 //	LONG          stream eight million bytes
 //	UNCOUNTED     fail to count this prompt's tokens
 //	CMD<<...>>    ask Claude Code to run a command, once
+//	TIMES=5       have it run the command so many times instead, one after another
+//	SAY<<...>>    say this instead of the usual reply
 //	LOOP<<...>>   ask for it again and again, without end
 //	RUN=name      note the request under this name
 package modeltest
@@ -25,6 +27,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +69,8 @@ func (m *Model) Seen() []Seen {
 
 var (
 	command = regexp.MustCompile(`(?s)(CMD|LOOP)<<(.*?)>>`)
+	times   = regexp.MustCompile(`TIMES=(\d+)`)
+	say     = regexp.MustCompile(`(?s)SAY<<(.*?)>>`)
 	named   = regexp.MustCompile(`RUN=(\w+)`)
 	usage   = regexp.MustCompile(`USAGE=(\{.*\})`)
 )
@@ -114,7 +119,7 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		return
 	}
 	var said []string
-	ran := false
+	ran := 0
 	for _, message := range r.Messages {
 		var one string
 		var blocks []block
@@ -123,7 +128,9 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		} else if json.Unmarshal(message.Content, &blocks) == nil {
 			for _, b := range blocks {
 				said = append(said, b.Text)
-				ran = ran || b.Type == "tool_result"
+				if b.Type == "tool_result" {
+					ran++
+				}
 			}
 		}
 	}
@@ -151,8 +158,15 @@ func (m *Model) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	if strings.Contains(last, "REPEAT") {
 		words = strings.Split(m.Value, "")
 	}
+	if found := say.FindStringSubmatch(all); found != nil {
+		words = []string{found[1]}
+	}
+	wanted := 1
+	if found := times.FindStringSubmatch(all); found != nil {
+		wanted, _ = strconv.Atoi(found[1])
+	}
 	var tool map[string]any
-	if found := command.FindStringSubmatch(all); found != nil && (!ran || found[1] == "LOOP") && len(r.Tools) > 0 {
+	if found := command.FindStringSubmatch(all); found != nil && (ran < wanted || found[1] == "LOOP") && len(r.Tools) > 0 {
 		tool = map[string]any{"type": "tool_use", "id": fmt.Sprintf("toolu_%d", time.Now().UnixNano()), "name": "Bash",
 			"input": map[string]any{"command": found[2], "description": "check step"}}
 	}

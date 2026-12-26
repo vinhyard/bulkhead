@@ -28,6 +28,7 @@ func newRun() Run {
 		Created: time.Date(2026, 12, 24, 22, 26, 39, 0, time.UTC),
 		Limits:  Limits{Cost: 2_000_000, Steps: 200, Time: 45 * time.Minute},
 		Spent:   Spent{Cost: 820_013, Estimated: true, Steps: 31, Time: 98 * time.Second},
+		Require: []ProofKind{Studio},
 		Proof:   []Proof{{Kind: CI, Passed: true}, {Kind: Studio}},
 	}
 }
@@ -61,8 +62,8 @@ func TestARunSurvivesReopening(t *testing.T) {
 }
 
 // Approved plan: a crashed run is started again, never resumed, and a run is
-// not landed until its stated proof passes. Goal: a run's guest is deleted at its
-// end, also when the run ended at a limit.
+// not landed until its stated proof passes. Goal: "a run stopped at its limit"
+// goes on "when the owner raises the limit".
 func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 	l, _ := openTemp(t)
 	if err := l.Add(t.Context(), newRun()); err != nil {
@@ -95,6 +96,9 @@ func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 		{"crash", "r2", setState(Interrupted), false, Interrupted},
 		{"resume after a crash", "r2", setState(Running), true, Interrupted},
 		{"reach a limit", "r3", setState(Stopped), false, Stopped},
+		{"go on", "r3", setState(Running), false, Running},
+		{"reach a limit again", "r3", setState(Stopped), false, Stopped},
+		{"land while stopped", "r3", setState(Landed), true, Stopped},
 		{"finish after a limit", "r3", setState(Done), false, Done},
 	} {
 		err := l.Update(t.Context(), step.id, step.change)

@@ -193,17 +193,24 @@ type Report struct {
 	size int64 // the length of the whole lines
 }
 
-// Verify reads the log in dir and checks every line and every body. It fails
-// with ErrBroken at the first that is not as it was written.
-func Verify(dir string) (Report, error) {
+// Read passes every entry of the log in dir to seen, and fails with ErrBroken at
+// the first line that does not follow the one before it. A gateway may be
+// writing the log meanwhile. It does not read the bodies; Verify does.
+func Read(dir string, seen func(Entry)) (Report, error) {
 	file, err := os.Open(filepath.Join(dir, linesName))
 	if err != nil {
 		return Report{}, err
 	}
 	defer file.Close()
+	return readChain(file, seen)
+}
+
+// Verify reads the log in dir and checks every line and every body. It fails
+// with ErrBroken at the first that is not as it was written.
+func Verify(dir string) (Report, error) {
 	checked := map[string]bool{}
 	var bad error
-	r, err := readChain(file, func(e Entry) {
+	r, err := Read(dir, func(e Entry) {
 		if e.Body == "" || checked[e.Body] || bad != nil {
 			return
 		}

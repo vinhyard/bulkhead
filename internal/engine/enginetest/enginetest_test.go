@@ -295,6 +295,16 @@ func (e opensTheMac) SetNetwork(ctx context.Context, name string, n engine.Netwo
 	return e.Engine.SetNetwork(ctx, name, n)
 }
 
+// limitsOnlyRunning cannot change the limits of a guest before it starts again.
+type limitsOnlyRunning struct{ engine.Engine }
+
+func (e limitsOnlyRunning) SetNetwork(ctx context.Context, name string, n engine.Network) error {
+	if g := e.Engine.(*second).guests[name]; g != nil && g.off == nil {
+		return engine.ErrNotRunning
+	}
+	return e.Engine.SetNetwork(ctx, name, n)
+}
+
 type runsTwo struct{ engine.Engine }
 
 func (e runsTwo) Create(ctx context.Context, spec engine.Spec) error {
@@ -319,6 +329,7 @@ func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
 		{func(e engine.Engine) engine.Engine { return mountsTheMac{e} }, "read a file of the Mac by its path there"},
 		{func(e engine.Engine) engine.Engine { return losesFiles{e} }, "after stop and start"},
 		{func(e engine.Engine) engine.Engine { return opensTheMac{e} }, "allow {Host:mac.second.internal Port:22"},
+		{func(e engine.Engine) engine.Engine { return limitsOnlyRunning{e} }, "change a stopped guest's limits"},
 		{func(e engine.Engine) engine.Engine { return runsTwo{e} }, "create a second guest beside a running one"},
 	} {
 		open := openSecond()

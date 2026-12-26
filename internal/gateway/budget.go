@@ -13,10 +13,13 @@ import (
 // shortens the largest reply down to this before it stops the run.
 const minReply = 4_096
 
-// limitError is a refusal because a limit is reached. It ends the run.
-type limitError string
+// limitError is a refusal because a limit is reached. It stops the run.
+type limitError struct {
+	limit ledger.Stop
+	text  string
+}
 
-func (e limitError) Error() string { return string(e) }
+func (e limitError) Error() string { return e.text }
 
 // run is a run the gateway serves.
 type run struct {
@@ -41,9 +44,12 @@ type run struct {
 	// that, but an account can be set to it, and only a reply tells.
 	us bool
 
-	// saving keeps the run record's writes in order, and guards announced.
+	// saving keeps the run record's writes in order, and guards the two below.
 	saving    sync.Mutex
 	announced bool
+	// ending is true once End was called. The record's state is the caller's from
+	// then on: a late reply must not stop a run that already goes on again.
+	ending bool
 }
 
 func (r *run) time(now time.Time) time.Duration {
@@ -124,9 +130,9 @@ func (b *budget) take(ctx context.Context, r *run, c *call, ask func(context.Con
 		now := b.now()
 		switch {
 		case r.time(now) >= r.limits.Time:
-			return hold{}, b.stop(r, "this run reached its limit of %s", r.limits.Time)
+			return hold{}, b.stop(r, ledger.AtTime, "this run reached its limit of %s", r.limits.Time)
 		case r.steps >= r.limits.Steps:
-			return hold{}, b.stop(r, "this run reached its limit of %d steps", r.limits.Steps)
+			return hold{}, b.stop(r, ledger.AtSteps, "this run reached its limit of %d steps", r.limits.Steps)
 		}
 		if today := dayOf(now); today != b.day {
 			b.day, b.spent = today, 0
@@ -172,9 +178,9 @@ func (b *budget) take(ctx context.Context, r *run, c *call, ask func(context.Con
 				return hold{}, err
 			}
 		case r.limits.Cost-r.spent <= b.limit-b.spent:
-			return hold{}, b.stop(r, "this run reached its limit of $%.2f", dollars(r.limits.Cost))
+			return hold{}, b.stop(r, ledger.AtCost, "this run reached its limit of $%.2f", dollars(r.limits.Cost))
 		default:
-			return hold{}, b.stop(r, "all runs together reached the limit of $%.2f a day", dollars(b.limit))
+			return hold{}, b.stop(r, ledger.AtDay, "all runs together reached the limit of $%.2f a day", dollars(b.limit))
 		}
 	}
 }
@@ -248,8 +254,8 @@ func (b *budget) wake() {
 }
 
 // stop ends a run at a limit. b.mu must be held.
-func (b *budget) stop(r *run, format string, args ...any) error {
-	r.stopped, r.ended = limitError(fmt.Sprintf(format, args...)), b.now()
+func (b *budget) stop(r *run, limit ledger.Stop, format string, args ...any) error {
+	r.stopped, r.ended = limitError{limit, fmt.Sprintf(format, args...)}, b.now()
 	b.wake()
 	return r.stopped
 }
@@ -287,6 +293,16 @@ func (b *budget) used(r *run) (ledger.Spent, ledger.MicroUSD) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return spent, r.held
+}
+
+// today is what all runs have used of the day's limit.
+func (b *budget) today() Day {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if today := dayOf(b.now()); today != b.day {
+		b.day, b.spent = today, 0
+	}
+	return Day{Spent: b.spent, Held: b.held, Limit: b.limit}
 }
 
 func dollars(m ledger.MicroUSD) float64 { return float64(m) / perMillion }

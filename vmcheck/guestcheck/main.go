@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vinhyard/bulkhead/internal/daemon"
 	"github.com/vinhyard/bulkhead/internal/engine"
@@ -104,7 +105,13 @@ func serve(ctx context.Context, state, image, port, pay, how string) error {
 	}
 	go http.Serve(upstream, model)
 	o.Upstream = "http://" + upstream.Addr().String()
-	if how == "forwarding" {
+	switch how {
+	// These two change only the daemon; its engine is whole.
+	case "keep":
+		o.Keep, how = 15*time.Second, "nothing"
+	case "day":
+		o.Day, how = 1_000_000, "nothing"
+	case "forwarding":
 		// Changing the real setting takes an administrator.
 		o.Forwarding = func() (bool, error) {
 			_, err := os.Stat(filepath.Join(state, "forwarding"))

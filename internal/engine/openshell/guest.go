@@ -321,9 +321,23 @@ func (e *Engine) stop(ctx context.Context, name string) error {
 	if err != nil || off(phase) {
 		return err
 	}
+	e.save(ctx, name)
 	e.halting(name)
 	_, err = e.command(ctx, "openshell", "sandbox", "stop", name)
 	return err
+}
+
+// saving is how long a guest may take to write its files to its disk.
+const saving = 20 * time.Second
+
+// save has a guest write its files to its disk before it is stopped. OpenShell
+// does that too, but gives it three seconds, ends the VM all the same, and says
+// so only in a log. A guest that does not save in time is stopped too: it may be
+// hostile, and nothing it does may keep it running.
+func (e *Engine) save(ctx context.Context, name string) {
+	ctx, cancel := context.WithTimeout(ctx, saving)
+	defer cancel()
+	e.command(ctx, "openshell", "sandbox", "exec", "--name", name, "--no-tty", "--no-login-shell", "--", "sync")
 }
 
 // Delete implements engine.Engine.

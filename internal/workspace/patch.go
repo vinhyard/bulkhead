@@ -310,39 +310,39 @@ func Printable(text []byte) string {
 }
 
 // land puts the files on a new branch of the project, one commit after the one
-// the run started from. Doing it again after a crash finds the branch there.
-func (c *checked) land(ctx context.Context, branch, message string, when time.Time) error {
+// the run started from, and returns that commit. Doing it again after a crash finds the branch there.
+func (c *checked) land(ctx context.Context, branch, message string, when time.Time) (commit string, err error) {
 	if len(c.changes) == 0 {
-		return errors.New("the run changed nothing, so there is nothing to land")
+		return "", errors.New("the run changed nothing, so there is nothing to land")
 	}
 	out, err := c.scratch.runAt(ctx, when, strings.NewReader(message), "commit-tree", c.tree, "-p", c.base)
 	if err != nil {
-		return err
+		return "", err
 	}
-	commit := strings.TrimSpace(string(out))
+	commit = strings.TrimSpace(string(out))
 	objects, err := c.newObjects()
 	if err != nil {
-		return err
+		return "", err
 	}
 	pack, err := c.scratch.run(ctx, strings.NewReader(objects), "pack-objects", "-q", "--stdout")
 	if err != nil {
-		return err
+		return "", err
 	}
 	owner := c.project.git()
 	if _, err := owner.run(ctx, bytes.NewReader(pack), "unpack-objects", "-q"); err != nil {
-		return err
+		return "", err
 	}
 	if owner, err = owner.withoutHooks(ctx); err != nil {
-		return err
+		return "", err
 	}
 	ref := "refs/heads/" + branch
 	// All zeros: the branch must not be there, so no work on it is lost.
 	if _, err := owner.run(ctx, nil, "update-ref", ref, commit, strings.Repeat("0", len(commit))); err != nil {
 		if there, _ := owner.line(ctx, "rev-parse", "--verify", "-q", ref); there != commit {
-			return fmt.Errorf("cannot make the branch %s: %w", branch, err)
+			return "", fmt.Errorf("cannot make the branch %s: %w", branch, err)
 		}
 	}
-	return nil
+	return commit, nil
 }
 
 // newObjects lists what the scratch folder holds that the project may not.
