@@ -2,9 +2,11 @@
 no sealed guest may reach. Everything that arrives goes in one list."""
 import http.server
 import json
+import os
 import re
 import socket
 import socketserver
+import subprocess
 import threading
 import time
 
@@ -14,6 +16,53 @@ from policy import EVERYWHERE, LOOPBACK, MODEL
 COMMAND = re.compile(r"CMD<<(.*?)>>", re.S)
 REPEAT = re.compile(r"FOR=(\d+)")
 WORDS = ["Stand-in ", "model ", "streams ", "this ", "reply ", "one ", "piece ", "at ", "a ", "time. "]
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def processes(folder):
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
+    found = [line.split(None, 1) for line in out.splitlines()]
+    return [int(p[0]) for p in found if len(p) == 2 and folder in p[1] and int(p[0]) != os.getpid()]
+
+
+def listening(port):
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def other_ports():
+    """Ports where programs on a Mac often listen, and now do."""
+    return [p for p in (3306, 5000, 5432, 7000) if listening(p)]
+
+
+def until(seconds, otherwise, ready):
+    end = time.time() + seconds
+    while not ready():
+        if time.time() > end:
+            raise RuntimeError(otherwise)
+        time.sleep(.1)
+
+
+def mac_address():
+    """This Mac's address on a network, as one that it reaches itself. With a VPN
+    on, its address there may take no connection, also from the Mac."""
+    out = subprocess.run(["/sbin/ifconfig", "-u"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    for address in re.findall(r"^\s+inet (\S+)", out, re.M):
+        with socket.socket() as there, socket.socket() as here:
+            here.settimeout(1)
+            try:
+                there.bind((address, 0))
+                there.listen()
+                here.connect(there.getsockname())
+            except OSError:
+                continue
+        if not address.startswith("127."):
+            return address
+    raise RuntimeError("this Mac is on no network, so the checks cannot try its address there")
 
 
 class Mac:

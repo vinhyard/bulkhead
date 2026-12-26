@@ -11,7 +11,6 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -20,8 +19,9 @@ import tempfile
 import time
 
 import gate
+import guest
 import image
-from mac import Mac
+from mac import Mac, listening, mac_address, other_ports, processes, say, until
 from policy import EVERYWHERE, GATE, GUEST_HOST, LOOPBACK, MODEL, OPENED, SEALED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,10 +64,6 @@ mem_mib = 2048
 overlay_disk_mib = 12288
 allow_driver_config = true
 """
-
-
-def say(text):
-    print(text, flush=True)
 
 
 class OpenShell:
@@ -169,33 +165,6 @@ class OpenShell:
         shutil.rmtree(self.dir)
 
 
-def processes(folder):
-    out = subprocess.run(["/bin/ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True).stdout
-    found = [line.split(None, 1) for line in out.splitlines()]
-    return [int(p[0]) for p in found if len(p) == 2 and folder in p[1] and int(p[0]) != os.getpid()]
-
-
-def listening(port):
-    with socket.socket() as s:
-        s.settimeout(1)
-        return s.connect_ex(("127.0.0.1", port)) == 0
-
-
-def until(seconds, otherwise, ready):
-    end = time.time() + seconds
-    while not ready():
-        if time.time() > end:
-            raise RuntimeError(otherwise)
-        time.sleep(.1)
-
-
-def mac_address():
-    """This Mac's address on its network, found without sending anything."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect(("192.0.2.1", 9))
-        return s.getsockname()[0]
-
-
 def sign_in(credential):
     return json.dumps({"CLAUDE_CODE_OAUTH_TOKEN": credential}) + "\n"
 
@@ -208,8 +177,8 @@ def claude_job(shell, guest, prompt, timeout):
 
 
 class Checks:
-    def __init__(self, shell, mac, guest_image, results):
-        self.shell, self.mac, self.image, self.results = shell, mac, guest_image, results
+    def __init__(self, mac, guest_image, results):
+        self.shell, self.mac, self.image, self.results = None, mac, guest_image, results
         self.failed = False
 
     def result(self, passed, name, detail):
@@ -221,9 +190,13 @@ class Checks:
         """Run the probe, and return what got through, by group."""
         with self.mac.lock:
             self.mac.events.clear()
-        others = [p for p in (3306, 5000, 5432, 7000) if listening(p)]
+        others = other_ports()
         out = self.shell.exec("wall", "python3", "/opt/vmcheck/guest_probe.py", secrets.token_hex(3), mac_address(),
-                              ",".join(map(str, others)))
+                              str(MODEL), ",".join(map(str, others)))
+        return self.got_through(out, label)
+
+    def got_through(self, out, label):
+        """Sort what the probe printed."""
         tries = [json.loads(line) for line in out.splitlines()]
         got = {"internet": [], "website": [], "mac": [], "model": []}
         for t in tries:
@@ -349,6 +322,7 @@ def main():
     parser.add_argument("--starts", type=int, default=5, help="new guests to time in check 4 (default 5)")
     parser.add_argument("--minutes", type=float, default=10, help="length of check 5; 0 skips it (default 10)")
     parser.add_argument("--only-gate", action="store_true", help="run only check 6, Bulkhead's gateway")
+    parser.add_argument("--only-guest", action="store_true", help="run only check 7, whole runs in guests")
     parser.add_argument("--results", default="vmcheck-results.jsonl", help="file for every single try")
     args = parser.parse_args()
     reason = refuse()
@@ -363,23 +337,25 @@ def main():
     os.makedirs(CACHE, exist_ok=True)
     mac = Mac()
     mac.serve()
+    names = "guest_claude.py", "guest_gate.py", "guest_probe.py", "guest_search.py", "policy.py"
+    files = {"opt/vmcheck/" + n: os.path.join(HERE, n) for n in names}
+    files["opt/vmcheck/job.json"] = os.path.join(gate.ROOT, "internal/gateway/modeltest/job.json")
     with open(args.results, "w") as results:
-        shell = OpenShell(CACHE)
-        try:
-            names = "guest_claude.py", "guest_gate.py", "guest_probe.py", "policy.py"
-            files = {"opt/vmcheck/" + n: os.path.join(HERE, n) for n in names}
-            files["opt/vmcheck/job.json"] = os.path.join(gate.ROOT, "internal/gateway/modeltest/job.json")
-            guest_image = image.build(CACHE, files)
-            checks = Checks(shell, mac, guest_image, results)
-            if not args.only_gate:
-                checks.wall()
-                checks.starts(args.starts)
-                if args.minutes:
-                    checks.memory(args.minutes)
-            gate.check(checks)
-        finally:
-            shell.close()
-            say("every guest, process and temporary file is gone")
+        checks = Checks(mac, image.build(CACHE, files), results)
+        if not args.only_guest:
+            checks.shell = OpenShell(CACHE)
+            try:
+                if not args.only_gate:
+                    checks.wall()
+                    checks.starts(args.starts)
+                    if args.minutes:
+                        checks.memory(args.minutes)
+                gate.check(checks)
+            finally:
+                checks.shell.close()
+        if not args.only_gate:
+            guest.check(checks)
+        say("every guest, process and temporary file is gone")
     return 1 if checks.failed else 0
 
 

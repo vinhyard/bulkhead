@@ -1,14 +1,15 @@
 # VM checks
 
-These measure the pinned OpenShell, and Bulkhead's gateway behind it, on a real Mac
-with real VMs. **Run them by hand**: GitHub's hosted checks run the project's tests
-but not these, because hosted Macs cannot start a VM. `run.py` refuses to start when
-`CI` is set. Unlike the project's tests, these may run on the owner's Mac.
+These measure the pinned OpenShell, Bulkhead's gateway behind it and whole runs, on a
+real Mac with real VMs. **Run them by hand**: GitHub's hosted checks run the project's
+tests but not these, because hosted Macs cannot start a VM. `run.py` refuses to start
+when `CI` is set. Unlike the project's tests, these may run on the owner's Mac.
 
 ```sh
 brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead
-vmcheck/run.py                # about 15 minutes, 10 of them check 5; longer the first time
+vmcheck/run.py                # about 25 minutes, 10 of them check 5; longer the first time
 vmcheck/run.py --only-gate    # check 6 alone, about a minute
+vmcheck/run.py --only-guest   # check 7 alone, about 9 minutes
 ```
 
 It needs Apple silicon, Python 3.9 or later, 2 GB of memory for the guest and
@@ -24,6 +25,7 @@ real credential: a stand-in model answers Claude Code.
 | 4 first request within 10 s | the middle one of five new guests makes it |
 | 5 building for ten minutes | one guest builds Python over and over and swap grows less than 1 GB |
 | 6 the gateway | see below |
+| 7 whole runs | see below |
 
 Check 5 also reports macOS's memory pressure. It does not judge it, because the
 pressure was high with no guest running too.
@@ -56,14 +58,34 @@ and when, with requests from the Mac itself, which skip OpenShell's proxy:
 - the gateway adds under 20 ms to a long job's request, compared with one sent
   straight to the model, and to 95% of all requests, the guest's too, by its own logs.
 
-No request goes to Anthropic, so check 6 does not show that Anthropic accepts what
-the gateway forwards.
+Check 7 runs the real daemon and command line with a stand-in model. It passes when
+
+- OpenShell keeps every rule of the engine interface;
+- an allowed name that points to a private address or to this Mac does not resolve,
+  while plain OpenShell calls the private one;
+- a job comes back as a patch, made with both of the project's own tools, and the
+  project's uncommitted work was not in the guest;
+- from inside a run, only the gateway answers;
+- a search of the guest's files, environments, command lines and mounted disks finds
+  no API key, SSH agent, home folder path, computer name or Git identity;
+- with a plan's token, that is the only credential in the guest, and it is in no file
+  there; on the Mac it is in no file of Bulkhead or OpenShell and on no command line;
+- a patch with the token is refused;
+- no guest is left after an interrupt and after a killed daemon;
+- a run is refused when a guest reaches another port, when OpenShell reports another
+  driver or an endpoint on `audit`, and when a tool has another checksum;
+- a guest with a network interface does not start while the Mac forwards traffic, and
+  ends when it starts to. The interface and the change are pretended: OpenShell gives
+  guests none, and changing the setting takes an administrator.
+
+No request goes to Anthropic, so checks 6 and 7 do not show that Anthropic accepts
+what the gateway forwards.
 
 `run.py` prints one line for each check and ends with status 0 if all passed, 1 if
 one failed and 2 if it could not start. Every single try is in
 `vmcheck-results.jsonl`.
 
-`run.py --minutes 0` skips check 5 and takes about three minutes.
+`run.py --minutes 0` skips check 5 and takes about 12 minutes.
 
 It keeps its state in a new folder in `/tmp`, and removes that folder, its guests
 and its processes when it ends. Downloads stay in
