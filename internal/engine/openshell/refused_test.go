@@ -123,6 +123,18 @@ esac
 	if err := e.watchGuest(t.Context(), "run-x"); err != nil {
 		t.Fatal(err)
 	}
+	// As for a new guest that gets the name of one OpenShell lost.
+	lost := e.followers["run-x"]
+	if err := e.watchGuest(t.Context(), "run-x"); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range lost {
+		select {
+		case <-f.done:
+		default:
+			t.Error("a lost guest is still followed")
+		}
+	}
 	write(filepath.Join(dir, "phase"), "Stopped", 0o600)
 	if err := e.Start(t.Context(), "run-x"); err != nil {
 		t.Fatal(err)

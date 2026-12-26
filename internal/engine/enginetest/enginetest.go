@@ -278,6 +278,15 @@ func (c *checker) network() {
 		c.want(fmt.Sprintf("allow %+v", bad), err, engine.ErrInvalid)
 	}
 	c.want("limit a guest that was never made", c.engine.SetNetwork(c.ctx, c.other.Name, docs), engine.ErrNotFound)
+
+	// The one failure that can be had from any engine, unless it is done by then.
+	gone, leave := context.WithCancel(c.ctx)
+	leave()
+	if err := c.engine.SetNetwork(gone, c.spec.Name, docs); err != nil {
+		_, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
+		c.want("run a command after a change of limits failed", err, engine.ErrNotRunning)
+		c.want("start a guest whose limits did not change", c.engine.Start(c.ctx, c.spec.Name), nil)
+	}
 }
 
 // traffic checks that web requests keep to a guest's limits, and that Watch hears

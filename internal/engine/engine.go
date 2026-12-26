@@ -117,7 +117,9 @@ type Engine interface {
 
 	// SetNetwork replaces the network limits of a guest, running or stopped. They
 	// hold when it returns, and stay through Stop and Start: a stopped guest must
-	// not run under its old ones for a moment once it starts.
+	// not run under its old ones for a moment once it starts. If it fails with
+	// another error than ErrInvalid or ErrNotFound, the guest is stopped: nobody
+	// knows which limits it has.
 	SetNetwork(ctx context.Context, name string, network Network) error
 
 	// Close stops every running guest, as Stop does, and ends every program the

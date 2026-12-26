@@ -203,12 +203,16 @@ func (s *second) Close() error {
 	return nil
 }
 
-func (s *second) SetNetwork(_ context.Context, name string, n engine.Network) error {
+func (s *second) SetNetwork(ctx context.Context, name string, n engine.Network) error {
 	if s.guests[name] == nil {
 		return engine.ErrNotFound
 	}
 	if err := n.Validate(s.HostName()); err != nil {
 		return err
+	}
+	if ctx.Err() != nil {
+		s.guests[name].stop()
+		return ctx.Err()
 	}
 	s.guests[name].limits = n
 	return nil
@@ -338,6 +342,16 @@ func (e limitsOnlyRunning) SetNetwork(ctx context.Context, name string, n engine
 	return e.Engine.SetNetwork(ctx, name, n)
 }
 
+// goesOnUnlimited lets a guest go on when a change of its limits failed.
+type goesOnUnlimited struct{ engine.Engine }
+
+func (e goesOnUnlimited) SetNetwork(ctx context.Context, name string, n engine.Network) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return e.Engine.SetNetwork(ctx, name, n)
+}
+
 type runsTwo struct{ engine.Engine }
 
 func (e runsTwo) Create(ctx context.Context, spec engine.Spec) error {
@@ -383,6 +397,7 @@ func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
 		{func(e engine.Engine) engine.Engine { return losesFiles{e} }, "after stop and start"},
 		{func(e engine.Engine) engine.Engine { return opensTheMac{e} }, "allow {Host:mac.second.internal Port:22"},
 		{func(e engine.Engine) engine.Engine { return limitsOnlyRunning{e} }, "change a stopped guest's limits"},
+		{func(e engine.Engine) engine.Engine { return goesOnUnlimited{e} }, "run a command after a change of limits failed"},
 		{func(e engine.Engine) engine.Engine { return runsTwo{e} }, "create a second guest beside a running one"},
 		{func(e engine.Engine) engine.Engine { return opensTheSite{e} }, "GET docs.example.com/upload went out against the guest's limits"},
 		{watched(func(watch func(engine.Traffic) error, t engine.Traffic) error { watch(t); return nil }), "a GET went out although Watch refused it"},

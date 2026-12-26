@@ -89,6 +89,8 @@ func (e *Engine) watchGuest(ctx context.Context, name string) error {
 	if e.watch == nil {
 		return nil
 	}
+	// A guest that OpenShell lost may have had this name.
+	e.unwatchGuest(name)
 	dir, err := e.guestDir(ctx, name)
 	if err == nil {
 		e.followers[name] = []*follower{follow(name, filepath.Join(dir, proxyLog), refusal, e.watch),

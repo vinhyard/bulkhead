@@ -107,12 +107,10 @@ func (r *Runner) change(ctx context.Context, id, reason string, to func(*job) (p
 	// Whoever asked may go away, but not leave a change half done.
 	ctx = context.WithoutCancel(ctx)
 	if err := r.Engine.SetNetwork(ctx, j.record.Guest, limits); err != nil {
-		// Before there is a guest, nothing has changed. After that nobody knows, and
-		// a run that may reach more than the log says must not go on.
+		// Without a guest nothing has changed. Otherwise the engine has stopped it, and
+		// nothing may start it again under limits that nobody knows.
 		if !errors.Is(err, engine.ErrNotFound) {
-			if back := r.Engine.SetNetwork(ctx, j.record.Guest, j.limits); back != nil {
-				err = errors.Join(err, r.Engine.Stop(ctx, j.record.Guest))
-			}
+			j.cancel(fmt.Errorf("the run's limits could not be changed: %w", err))
 		}
 		return errors.Join(err, r.Gateway.Changed(id, j.rules, "the change failed"))
 	}

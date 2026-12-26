@@ -501,12 +501,22 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 		return err
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	g, err := e.find(name)
 	if err != nil {
+		e.mu.Unlock()
 		return err
 	}
-	return g.set(state{Running: g.state.Running, Network: clone(network)})
+	if err = ctx.Err(); err == nil {
+		err = g.set(state{Running: g.state.Running, Network: clone(network)})
+	}
+	wait := func() {}
+	if err != nil {
+		wait = g.halt()
+		err = errors.Join(err, g.set(state{Network: g.state.Network}))
+	}
+	e.mu.Unlock()
+	wait()
+	return err
 }
 
 // find must be called with e.mu held.

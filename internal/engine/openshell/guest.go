@@ -402,6 +402,15 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	err := e.limit(ctx, name, network)
+	if err == nil || errors.Is(err, engine.ErrNotFound) {
+		return err
+	}
+	return errors.Join(err, e.stop(context.WithoutCancel(ctx), name))
+}
+
+// limit gives a guest other limits. If it fails, either may be in force.
+func (e *Engine) limit(ctx context.Context, name string, network engine.Network) error {
 	phase, err := e.find(ctx, name, false)
 	if err != nil {
 		return err
@@ -415,14 +424,10 @@ func (e *Engine) SetNetwork(ctx context.Context, name string, network engine.Net
 	if !off(phase) {
 		args = append(args, "--wait")
 	}
-	if _, err = e.command(ctx, "openshell", args...); err == nil {
-		err = e.enforced(ctx, name, &limits)
+	if _, err := e.command(ctx, "openshell", args...); err != nil {
+		return err
 	}
-	if err != nil {
-		// Nobody knows which limits hold now, so the guest must not go on.
-		return errors.Join(err, e.stop(context.WithoutCancel(ctx), name))
-	}
-	return nil
+	return e.enforced(ctx, name, &limits)
 }
 
 // Close implements engine.Engine.
