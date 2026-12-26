@@ -13,8 +13,10 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 GIT_TERM
 export GIT_AUTHOR_NAME=Bulkhead GIT_AUTHOR_EMAIL=bulkhead@localhost
 export GIT_COMMITTER_NAME=Bulkhead GIT_COMMITTER_EMAIL=bulkhead@localhost
 session=$6
-# The guest is the wall, so Claude Code asks for no permission inside it. The two
-# tools it may not use need a website or a server the gateway refuses.
+# The guest is the wall, so Claude Code asks for no permission inside it. Two tools
+# would only fail: the gateway refuses WebSearch, which runs at Anthropic, and
+# WebFetch first asks Anthropic about each website, at an address no profile allows.
+# For websites that a profile allows there is curl.
 set -- --model "$4" --dangerously-skip-permissions --disallowedTools WebSearch WebFetch \
 	--output-format stream-json --verbose --append-system-prompt \
 	"You work in a throwaway virtual machine that reaches $7 When you are done, every change to the files of this Git project is taken out as one patch for its owner to review, committed or not. There is nowhere to push. End your last message with a line that names the checks the patch still needs because you could not run them here, such as \"Proof needed: ci, studio\". Write ci for the project's own hosted checks, studio for a check in Roblox Studio, mac for a build or a check on a real Mac, or none."

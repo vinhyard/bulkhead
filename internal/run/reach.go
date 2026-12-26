@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
@@ -21,12 +22,17 @@ const maxTraffic = 10_000
 
 var errTraffic = cut{ledger.AtTraffic, fmt.Sprintf("this run was stopped after %d web requests and refused connections", maxTraffic)}
 
-// network returns the limits that rules stand for, on this engine.
-func (r *Runner) network(rules policy.Rules) (engine.Network, error) {
-	list, err := policy.Allowlist(r.State)
-	if err != nil {
-		return engine.Network{}, err
+// allowlist reads what the owner lets a run on this profile read. A mistake in the
+// file must not keep a run from being sealed, which reads nothing.
+func (r *Runner) allowlist(profile policy.Profile) ([]string, error) {
+	if profile == policy.Sealed {
+		return nil, nil
 	}
+	return policy.Allowlist(r.State)
+}
+
+// network returns the limits that rules stand for, on this engine.
+func (r *Runner) network(rules policy.Rules, list []string) (engine.Network, error) {
 	limits, err := rules.Network(list, r.Port)
 	if err != nil {
 		return engine.Network{}, err
@@ -47,8 +53,9 @@ func (r *Runner) Watch(t engine.Traffic) error {
 	if j.traffic > maxTraffic {
 		if j.traffic == maxTraffic+1 {
 			r.Gateway.Ended(j.record.ID, errTraffic.Error())
-			j.enough(errTraffic)
 		}
+		// Each time: what the guest does now may have begun after the last one.
+		j.enough(errTraffic)
 		return errTraffic
 	}
 	return r.Gateway.Saw(j.record.ID, t)
@@ -57,16 +64,24 @@ func (r *Runner) Watch(t engine.Traffic) error {
 // Change puts the live run on other rules, wider ones too. It is the owner's: no
 // request of a guest may lead here.
 func (r *Runner) Change(ctx context.Context, id string, rules policy.Rules) error {
-	return r.change(ctx, id, "the owner asked for it", func(policy.Rules) (policy.Rules, error) { return rules, nil })
+	return r.change(ctx, id, "the owner asked for it", func(*job) (policy.Rules, []string, error) {
+		list, err := r.allowlist(rules.Profile)
+		return rules, list, err
+	})
 }
 
 // Narrow puts the live run on a profile that allows no more than its own. Its
-// guest may ask for that.
+// guest may ask for that, so it goes by the allowlist the owner last put the run on:
+// the file may name more by now.
 func (r *Runner) Narrow(ctx context.Context, id string, to policy.Profile) error {
-	return r.change(ctx, id, "the guest asked for it", func(now policy.Rules) (policy.Rules, error) { return now.Narrow(to) })
+	return r.change(ctx, id, "the guest asked for it", func(j *job) (policy.Rules, []string, error) {
+		rules, err := j.rules.Narrow(to)
+		return rules, j.list, err
+	})
 }
 
-func (r *Runner) change(ctx context.Context, id, reason string, to func(policy.Rules) (policy.Rules, error)) error {
+// change puts the live run on the rules and the allowlist that to returns.
+func (r *Runner) change(ctx context.Context, id, reason string, to func(*job) (policy.Rules, []string, error)) error {
 	r.changing.Lock()
 	defer r.changing.Unlock()
 	r.mu.Lock()
@@ -75,13 +90,16 @@ func (r *Runner) change(ctx context.Context, id, reason string, to func(policy.R
 	if j == nil || j.record.ID != id {
 		return fmt.Errorf("run %s is not going on", id)
 	}
-	rules, err := to(j.rules)
+	rules, list, err := to(j)
 	if err != nil {
 		return err
 	}
-	limits, err := r.network(rules)
+	limits, err := r.network(rules, list)
 	if err != nil {
 		return err
+	}
+	if reflect.DeepEqual(rules, j.rules) && reflect.DeepEqual(limits, j.limits) {
+		return nil
 	}
 	if err := r.Gateway.Changed(id, rules, reason); err != nil {
 		return err
@@ -98,7 +116,7 @@ func (r *Runner) change(ctx context.Context, id, reason string, to func(policy.R
 		}
 		return errors.Join(err, r.Gateway.Changed(id, j.rules, "the change failed"))
 	}
-	j.rules, j.limits = rules, limits
+	j.rules, j.list, j.limits = rules, list, limits
 	return r.Records.Update(ctx, id, func(record *ledger.Run) error {
 		record.Profile, record.Approved = string(rules.Profile), rules.Approved
 		return nil
@@ -119,7 +137,7 @@ func (r *Runner) setLive(j *job) {
 	r.live = j
 }
 
-// onTraffic says what ends the work of a run that made too much traffic.
+// onTraffic says what each further request ends of a run that made too many.
 func (j *job) onTraffic(enough func(error)) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

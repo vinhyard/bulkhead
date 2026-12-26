@@ -339,12 +339,13 @@ class Check:
         # is one, a ping, and three by UDP in Bulkhead's own check of the guest.
         packets = 4 + 3 * (1 + len(addresses)) + 1 + 3
         counted = sum("UDP or ping" in e["reason"] for e in refused)
-        # A connection that breaks under the load before OpenShell has read a request
-        # gets no answer, and there is no request to log.
+        # With curl's errors 6, 7 and 35 there was no name, connection or TLS, so no
+        # request was sent that could be in the log. No other error explains a gap.
         lost = burst.count("000") if reads else 0
+        unsent = sum(bool(re.match(r"curl: \((6|7|35)\)", said)) for said in web["burst"]["said"].values())
         secret = any(re.match(r"bh\w+\.example\.com$", e.get("host", "")) for e in refused)
         private = any("sslip" in e.get("host", "") for e in refused)
-        self.result(sent == sorted(wanted) and not missing and counted == packets and secret and private and lost <= len(burst) // 100,
+        self.result(sent == sorted(wanted) and not missing and counted == packets and secret and private and lost <= len(burst) // 100 and (lost == unsent or not reads),
                     "%s logs all it lets out and all it refuses" % name,
                     "%d sent and %d refused, by address, IPv6, name lookup, proxy, UDP and ping, on %d addresses of the Mac; %d of %d requests, 40 at a time, got no answer%s" % (
                         len(sent), len(refused), len(addresses), lost, len(burst), " " + str(web["burst"]["said"]) if lost else "") +

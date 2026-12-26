@@ -86,7 +86,7 @@ const proxyLog, consoleLog = "supervisor.err.log", "rootfs-console.log"
 // watchGuest begins to follow the logs of a guest that OpenShell was just told to
 // start. The caller holds e.mu.
 func (e *Engine) watchGuest(ctx context.Context, name string) error {
-	if e.watch == nil || e.followers[name] != nil {
+	if e.watch == nil {
 		return nil
 	}
 	dir, err := e.guestDir(ctx, name)

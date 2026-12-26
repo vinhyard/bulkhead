@@ -72,7 +72,9 @@ replaces what was approved before.
 at most 32 with what you approve. Without it, `fetch` reads the Python, npm and Rust
 package registries, the Python manual and MDN. Go's module proxy is not among them: it
 asks other sites for a module on behalf of whoever names one, which carries words out.
-A subdomain is a name of its own.
+A subdomain is a name of its own. A run keeps the list it started with: a change of the
+file counts for the next run, or once you use `bulkhead profile` or `bulkhead resume` on
+this one.
 
 **The wall is outside the guest.** OpenShell opens each connection on the Mac and
 refuses what the rules do not allow. It then asks Bulkhead about the rest, which
@@ -115,8 +117,7 @@ files. What was finished is not done or charged again, but the model reads the
 conversation so far again, as with every request. A run that stopped at its own dollars,
 steps or minutes needs a higher limit first. Limits count from the run's first start, so
 a run that spent $2 of $2 goes on with `-dollars 4` and can spend $2 more. It keeps its
-profile and what you approved, but the allowlist counts as it is by then. After 24 hours
-the guest is deleted, and what the run did until it stopped stays as its patch.
+profile and what you approved. After 24 hours the guest is deleted, and what the run did until it stopped stays as its patch.
 
 **A crash ends a run.** If the daemon or the guest dies while a run is at work, nobody
 knows what state its files are in. The next daemon marks the run interrupted and deletes
@@ -381,7 +382,8 @@ For the web, each allowed or refused request is a line with its host, method and
   refusal; of 1,600 it missed 9, and 11 the next time. They were refused all the same,
   and an allowed request is never missing.
 - After 10,000 of these lines the run is stopped, so that no guest fills the disk. Its
-  patch is kept, and `resume` gives it 10,000 more.
+  patch is kept, unless the guest still makes requests while Bulkhead collects it, and
+  `resume` gives it 10,000 more.
 - A change of profile is a line too, with who asked for it.
 
 ## Layout

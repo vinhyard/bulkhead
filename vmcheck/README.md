@@ -74,9 +74,9 @@ Check 7 runs the real daemon and command line with a stand-in model. It passes w
   gets no answer, and neither does any service on any address of this Mac but the
   model port;
 - the log has every request that went out and every try that was refused, also when
-  400 requests come, 40 at a time, of which 4 may break before they are sent. With many
-  more, OpenShell leaves some refusals out; the main README says how many. It does not
-  say where UDP and ping were going;
+  400 requests come, 40 at a time. Up to 4 of them may be missing if curl says that it
+  got no connection to send them on. With many more, OpenShell leaves some refusals out;
+  the main README says how many. It does not say where UDP and ping were going;
 - a run can narrow itself, only the owner can widen it, and that ends with the run;
 - a run with untrusted input, private data and a way out is refused when nobody
   attends it;

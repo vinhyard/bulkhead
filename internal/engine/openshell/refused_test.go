@@ -1,6 +1,7 @@
 package openshell
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,5 +70,71 @@ func TestEveryRefusalInOpenShellsLogsIsTold(t *testing.T) {
 		if strings.Join(got, "\n") != strings.Join(c.want, "\n") {
 			t.Errorf("%s: told\n%s\nwant\n%s", c.file, strings.Join(got, "\n"), strings.Join(c.want, "\n"))
 		}
+	}
+}
+
+// Bug: a guest whose VM had ended by itself was still followed, in a file that Start
+// deletes, so nothing it was refused after that was told. The program here answers
+// as OpenShell does; the refusal is a line OpenShell wrote.
+func TestAGuestIsWatchedAgainAfterItsVMEndedByItself(t *testing.T) {
+	whole, err := os.ReadFile(filepath.Join("testdata", proxyLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line []byte
+	for l := range bytes.Lines(whole) {
+		if seen, ok := refusal(l); ok && seen.Path == "/post" {
+			line = l
+		}
+	}
+	dir := t.TempDir()
+	guest := filepath.Join(dir, "os", "sandboxes", "g1")
+	write := func(name, text string, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(text), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(dir, "refused"), string(line), 0o600)
+	write(filepath.Join(dir, "phase"), "Ready", 0o600)
+	write(filepath.Join(guest, proxyLog), "", 0o600)
+	write(filepath.Join(dir, "bin", "openshell"), `#!/bin/sh
+case "$1 $2" in
+"gateway info") echo '{"version": "`+Version+`", "compute_drivers": [{"name": "vm", "capabilities": {"driver_name": "openshell-driver-vm"}}]}' ;;
+"sandbox list") echo '{"sandboxes": [{"id": "g1", "name": "run-x", "phase": "'"$(cat phase)"'"}]}' ;;
+"policy get") echo '{"policy": {}}' ;;
+"sandbox start") cp refused os/sandboxes/g1/`+proxyLog+` && printf Ready > phase ;;
+*) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`, 0o700)
+
+	var mu sync.Mutex
+	var told []string
+	e := &Engine{dir: dir, env: []string{"PATH=/usr/bin:/bin"}, boots: map[string]chan struct{}{}, followers: map[string][]*follower{},
+		watch: func(seen engine.Traffic) error {
+			mu.Lock()
+			defer mu.Unlock()
+			told = append(told, seen.Method+" "+seen.Path)
+			return nil
+		}}
+	if err := e.watchGuest(t.Context(), "run-x"); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dir, "phase"), "Stopped", 0o600)
+	if err := e.Start(t.Context(), "run-x"); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dir, "phase"), "Stopped", 0o600)
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// After Close, all is told and nothing follows any more.
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(told, ",") != "POST /post" || len(e.followers) != 0 {
+		t.Errorf("told %q, want the POST once; %d guests are still followed", told, len(e.followers))
 	}
 }

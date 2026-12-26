@@ -41,7 +41,8 @@ type job struct {
 	// started is true once Claude Code may have changed something in the guest.
 	started bool
 
-	rules   policy.Rules   // guarded by Runner.changing, as the next is
+	rules   policy.Rules   // guarded by Runner.changing, as the next two are
+	list    []string       // the allowlist as it was when the owner set the rules
 	limits  engine.Network // what the rules stand for
 	traffic int            // guarded by Runner.mu, as the next is
 	enough  func(error)
@@ -121,11 +122,18 @@ func (j *job) finishGoal(ctx context.Context) (ending, error) {
 	// The guest's Git may never return, and the owner's stop no longer counts here.
 	taking, end := context.WithTimeout(ctx, j.Taking)
 	defer end()
+	// What the guest left running, or a filter its Git starts, can go on making
+	// requests.
+	taking, enough := context.WithCancelCause(taking)
+	defer enough(nil)
+	j.onTraffic(enough)
 	if err := workspace.Collect(taking, j.Engine, j.State, j.record, projectFolder, j.secrets()...); err != nil {
 		if ctx.Err() != nil || errors.Is(err, engine.ErrNotRunning) {
 			return ending{}, err
 		}
-		if taking.Err() != nil {
+		if context.Cause(taking) == errTraffic {
+			err = fmt.Errorf("the guest went on after %d web requests and refused connections", maxTraffic)
+		} else if taking.Err() != nil {
 			err = fmt.Errorf("it took over %s to take out", j.Taking)
 		}
 		ended.proof = nil

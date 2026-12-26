@@ -178,6 +178,8 @@ func (e *Engine) Start(ctx context.Context, name string) error {
 	if err := errors.Join(free(phases), e.preflight(ctx), e.enforced(ctx, name, nil)); err != nil {
 		return err
 	}
+	// If its VM ended by itself, its logs are still being followed.
+	e.unwatchGuest(name)
 	if err := e.forget(ctx, name); err != nil {
 		return err
 	}
@@ -436,7 +438,12 @@ func (e *Engine) Close() error {
 			errs = append(errs, e.stop(ctx, name))
 		}
 	}
-	return errors.Join(append(errs, e.end())...)
+	errs = append(errs, e.end())
+	// Also of guests whose VM ended by itself, which nobody stopped.
+	for name := range e.followers {
+		e.unwatchGuest(name)
+	}
+	return errors.Join(errs...)
 }
 
 var _ engine.Engine = (*Engine)(nil)

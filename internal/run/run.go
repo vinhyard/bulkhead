@@ -194,7 +194,11 @@ func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (l
 	if err := r.mayStart(); err != nil {
 		return ledger.Run{}, err
 	}
-	limits, err := r.network(q.Rules)
+	allowed, err := r.allowlist(q.Rules.Profile)
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	limits, err := r.network(q.Rules, allowed)
 	if err != nil {
 		return ledger.Run{}, err
 	}
@@ -238,7 +242,7 @@ func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (l
 		return ledger.Run{}, err
 	}
 	j := job{Runner: r, record: record, project: project, needed: needed, image: image, daemon: daemon, going: g, cancel: cancel,
-		rules: q.Rules, limits: limits, enough: func(error) {}}
+		rules: q.Rules, list: allowed, limits: limits, enough: func(error) {}}
 	defer j.keepNews(say)()
 	j.say("run " + id)
 	r.setLive(&j)
@@ -277,7 +281,11 @@ func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) 
 	}
 	// Only its owner resumes a run, so it goes by the allowlist as it is now.
 	rules := policy.Rules{Profile: policy.Profile(before.Profile), Approved: before.Approved}
-	limits, err := r.network(rules)
+	allowed, err := r.allowlist(rules.Profile)
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	limits, err := r.network(rules, allowed)
 	if err != nil {
 		return ledger.Run{}, err
 	}
@@ -307,7 +315,7 @@ func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) 
 		return ledger.Run{}, err
 	}
 	j := job{Runner: r, record: record, project: project, daemon: daemon, going: g, cancel: cancel,
-		rules: rules, limits: limits, enough: func(error) {}}
+		rules: rules, list: allowed, limits: limits, enough: func(error) {}}
 	defer j.keepNews(say)()
 	j.say("run " + record.ID + " goes on")
 	r.setLive(&j)
