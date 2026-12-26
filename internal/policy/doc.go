@@ -1,6 +1,5 @@
-// Package policy will turn a run's network profile into the limits an engine
-// enforces, and refuse combinations no profile allows.
+// Package policy turns a run's network profile, and what the owner approved for
+// the run, into the limits an engine enforces.
 //
-// It decides; it does not enforce. OpenShell enforces the web allowlist, opens
-// TLS and keeps the connection log, all outside the guest.
+// It decides; it does not enforce. OpenShell does that, outside the guest.
 package policy

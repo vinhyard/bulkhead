@@ -18,6 +18,7 @@ import (
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/policy"
 	"github.com/vinhyard/bulkhead/internal/run"
 	"github.com/vinhyard/bulkhead/internal/workspace"
 )
@@ -41,6 +42,12 @@ const usage = `usage: bulkhead <command>
     -steps 200              the most requests it may send to the model
     -minutes 60             the most minutes Claude Code may work
     -proof ci,studio,mac    checks the patch needs, whatever Claude Code says
+    -profile sealed         sealed: the model and nothing else
+                            fetch: reads the websites on the allowlist too
+                            attended: does what you approve with -allow too
+    -allow SITE             approve reading a website, such as example.com, or one
+                            action, such as "POST example.com/exact/path"; for
+                            this run only, and as often as you like
   ps                        list the runs: live ones, and the newest that are over
     -all                    list every run
   top                       watch the live runs and the day's spending
@@ -50,6 +57,9 @@ const usage = `usage: bulkhead <command>
   resume RUN                have a stopped run go on where it was
     -dollars, -steps, -minutes
                             new limits, counted from the run's first start
+  profile RUN PROFILE [APPROVAL ...]
+                            put a run that is going on on another profile, with
+                            these approvals and no others
   review RUN                show a run's patch, scripts, CI and hooks first
   proof RUN                 show what the patch still needs, and put it on a branch
                             where that can be checked
@@ -96,6 +106,8 @@ func Run(ctx context.Context, args []string, engines engine.Set, madeFor string,
 		return resume(ctx, rest, stdout, stderr)
 	case "proof":
 		return proof(ctx, rest, stdin, stdout, stderr)
+	case "profile":
+		return changeProfile(ctx, rest, stdout, stderr)
 	case "verify-log":
 		return verifyLog(rest, stdout, stderr)
 	case "review", "land":
@@ -191,11 +203,17 @@ func runGoal(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&asked.Commit, "commit", "HEAD", "the commit of the project to start from")
 	limits := limitFlags(flags, asked.Limits)
 	proof := flags.String("proof", "", "checks the patch needs, whatever Claude Code says: ci, studio, mac")
+	profile := flags.String("profile", string(policy.Sealed), "what the run may reach: sealed, fetch or attended")
+	flags.Func("allow", "a website or an action to approve for this run", func(approval string) error {
+		asked.Rules.Approved = append(asked.Rules.Approved, approval)
+		return nil
+	})
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return exitOK
 	} else if err != nil {
 		return exitUsage
 	}
+	asked.Rules.Profile = policy.Profile(*profile)
 	if state == "" || flags.NArg() != 2 {
 		fmt.Fprintf(stderr, "bulkhead: run needs a project and one goal in quotes\n\n%s", usage)
 		return exitUsage
@@ -286,6 +304,28 @@ func resume(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return nil
 	})
 	return max(status, failed)
+}
+
+// changeProfile is how the owner widens a run, or narrows it.
+func changeProfile(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var state string
+	flags := newFlags("profile", &state, stderr)
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return exitOK
+	} else if err != nil {
+		return exitUsage
+	}
+	if state == "" || flags.NArg() < 2 {
+		fmt.Fprintf(stderr, "bulkhead: profile needs a run and a profile\n\n%s", usage)
+		return exitUsage
+	}
+	id, rules := flags.Arg(0), policy.Rules{Profile: policy.Profile(flags.Arg(1)), Approved: flags.Args()[2:]}
+	if err := daemon.Change(ctx, state, id, rules); err != nil {
+		fmt.Fprintf(stderr, "bulkhead: %v\n", err)
+		return exitFailed
+	}
+	fmt.Fprintf(stdout, "run %s is now on the profile %s\n", id, rules.Profile)
+	return exitOK
 }
 
 // runPatch runs review or land.

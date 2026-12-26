@@ -7,9 +7,9 @@ when `CI` is set. Unlike the project's tests, these may run on the owner's Mac.
 
 ```sh
 brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead
-vmcheck/run.py                # about 30 minutes, 10 of them check 5; longer the first time
+vmcheck/run.py                # about 31 minutes, 10 of them check 5; longer the first time
 vmcheck/run.py --only-gate    # check 6 alone, about a minute
-vmcheck/run.py --only-guest   # check 7 alone, about 9 minutes
+vmcheck/run.py --only-guest   # check 7 alone, about 10 minutes
 vmcheck/run.py --only-runs    # check 8 alone, about 5 minutes
 ```
 
@@ -67,7 +67,19 @@ Check 7 runs the real daemon and command line with a stand-in model. It passes w
   while plain OpenShell calls the private one;
 - a job comes back as a patch, made with both of the project's own tools, and the
   project's uncommitted work was not in the guest;
-- from inside a run, only the gateway answers;
+- `sealed` lets no web request out, `fetch` lets out GET and HEAD to its allowed site,
+  and `attended` adds one approved POST. A POST, an upload, a GET with a body, a
+  request hidden behind another and a request without TLS do not go out;
+- in each profile a try by address, IPv6, name lookup, UDP, ping or past the proxy
+  gets no answer, and neither does any service on any address of this Mac but the
+  model port;
+- the log has every request that went out and every try that was refused, also when
+  400 requests come, 40 at a time, of which 4 may break before they are sent. With many
+  more, OpenShell leaves some refusals out; the main README says how many. It does not
+  say where UDP and ping were going;
+- a run can narrow itself, only the owner can widen it, and that ends with the run;
+- a run with untrusted input, private data and a way out is refused when nobody
+  attends it;
 - a search of the guest's files, environments, command lines and mounted disks finds
   no API key, SSH agent, home folder path, computer name or Git identity;
 - with a plan's token, that is the only credential in the guest, and it is in no file
@@ -77,10 +89,16 @@ Check 7 runs the real daemon and command line with a stand-in model. It passes w
 - an interrupt stops the run and keeps its guest until the run is ended for good, and
   no guest is left after a killed daemon;
 - a run is refused when a guest reaches another port, when OpenShell reports another
-  driver or an endpoint on `audit`, and when a tool has another checksum;
+  driver, an endpoint on `audit` or a site it would open without asking Bulkhead, and
+  when a tool has another checksum;
 - a guest with a network interface does not start while the Mac forwards traffic, and
   ends when it starts to. The interface and the change are pretended: OpenShell gives
   guests none, and changing the setting takes an administrator.
+
+Bulkhead runs one guest at a time and OpenShell gives a guest no network interface, so
+there is no second guest to try to reach.
+
+The profiles are tried on example.com and example.org, which get a few small requests.
 
 Check 8 also runs the real daemon and command line with a stand-in model. It passes when
 
@@ -106,7 +124,7 @@ what the gateway forwards.
 one failed and 2 if it could not start. Every single try is in
 `vmcheck-results.jsonl`.
 
-`run.py --minutes 0` skips check 5 and takes about 17 minutes.
+`run.py --minutes 0` skips check 5 and takes about 18 minutes.
 
 It keeps its state in a new folder in `/tmp`, and removes that folder, its guests
 and its processes when it ends. Downloads stay in

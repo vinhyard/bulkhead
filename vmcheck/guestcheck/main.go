@@ -74,7 +74,14 @@ func rules(ctx context.Context, state, image string) error {
 	}
 	defer os.RemoveAll(mac)
 	return enginetest.Check(ctx, enginetest.Subject{Open: openshell.Open, Options: engine.Options{StateDir: engineDir(state)},
-		Spec: spec("", image), Folder: "/sandbox"}, mac)
+		Spec: spec("", image), Folder: "/sandbox", Site: "example.com", OtherSite: "example.org",
+		Request: func(method, host, path, body string) []string {
+			args := []string{"curl", "-sSf", "-m", "20", "-o", "/dev/null", "-X", method}
+			if body != "" {
+				args = append(args, "-d", body)
+			}
+			return append(args, "https://"+host+path)
+		}}, mac)
 }
 
 func spec(name, image string) engine.Spec {

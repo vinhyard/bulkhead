@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -265,6 +267,18 @@ func history(state, id string) ([]logged, error) {
 			lines = append(lines, logged{e.Time, "refused: " + e.Reason})
 		case gateway.Stopped:
 			lines = append(lines, logged{e.Time, "stopped: " + e.Reason})
+		case gateway.Web, gateway.WebRefused:
+			text := strings.TrimSpace(fmt.Sprintf("%s %s%s", e.Method, net.JoinHostPort(e.Host, strconv.Itoa(e.Port)), e.Path))
+			if e.Reason != "" {
+				text += " refused: " + e.Reason
+			}
+			lines = append(lines, logged{e.Time, text})
+		case gateway.Profile:
+			text := "may reach: " + string(e.Rules.Profile)
+			if len(e.Rules.Approved) > 0 {
+				text += " with " + strings.Join(e.Rules.Approved, ", ")
+			}
+			lines = append(lines, logged{e.Time, text + "; " + e.Reason})
 		}
 	})
 	if errors.Is(broken, fs.ErrNotExist) {

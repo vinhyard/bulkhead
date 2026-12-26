@@ -20,6 +20,7 @@ type policy struct {
 	Version    int             `json:"version"`
 	Filesystem filesystem      `json:"filesystem_policy"`
 	Network    map[string]rule `json:"network_policies"`
+	Middleware map[string]hook `json:"network_middlewares,omitempty"`
 }
 
 type filesystem struct {
@@ -29,11 +30,11 @@ type filesystem struct {
 }
 
 type rule struct {
-	Binaries  []binary   `json:"binaries"`
+	Binaries  []program  `json:"binaries"`
 	Endpoints []endpoint `json:"endpoints"`
 }
 
-type binary struct {
+type program struct {
 	Path string `json:"path"`
 }
 
@@ -42,9 +43,31 @@ type endpoint struct {
 	Port        int    `json:"port"`
 	Protocol    string `json:"protocol"`
 	Enforcement string `json:"enforcement"`
-	Access      string `json:"access"`
+	// Either Access or Rules says which requests pass. Access read-only would not
+	// do for a website: OpenShell counts OPTIONS to it.
+	Access string    `json:"access,omitempty"`
+	Rules  []allowed `json:"rules,omitempty"`
 	// AllowedIPs, when there are any, are the only addresses the host may have.
 	AllowedIPs []string `json:"allowed_ips,omitempty"`
+}
+
+type allowed struct {
+	Allow request `json:"allow"`
+}
+
+type request struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+}
+
+// hook has OpenShell ask a program about every request to some hosts that its
+// rules let through.
+type hook struct {
+	Middleware string `json:"middleware"`
+	OnError    string `json:"on_error"`
+	Endpoints  struct {
+		Include []string `json:"include"`
+	} `json:"endpoints"`
 }
 
 // enforce makes OpenShell block what a policy does not allow. Its default,
@@ -62,21 +85,29 @@ func newPolicy(n engine.Network, open []netip.Prefix) policy {
 		ReadOnly:  []string{"/bin", "/usr", "/lib", "/etc", "/proc", "/dev/urandom", "/opt", "/var/log"},
 		ReadWrite: []string{"/tmp", "/dev/null"}}}
 	add := func(name string, endpoints ...endpoint) {
-		p.Network[name] = rule{Binaries: []binary{{"/**"}}, Endpoints: endpoints}
+		p.Network[name] = rule{Binaries: []program{{"/**"}}, Endpoints: endpoints}
 	}
 	if n.GatewayPort != 0 {
-		add("gateway", endpoint{Host: HostName, Port: n.GatewayPort, Protocol: "rest", Enforcement: enforce, Access: string(engine.Full)})
+		add("gateway", endpoint{Host: HostName, Port: n.GatewayPort, Protocol: "rest", Enforcement: enforce, Access: "full"})
 	}
 	var addresses []string
 	for _, prefix := range open {
 		addresses = append(addresses, prefix.String())
 	}
-	var allowed []endpoint
+	var sites []endpoint
+	asked := hook{Middleware: gateName, OnError: "fail_closed"}
 	for _, a := range n.Allow {
-		allowed = append(allowed, endpoint{Host: a.Host, Port: a.Port, Protocol: "rest", Enforcement: enforce, Access: string(a.Access), AllowedIPs: addresses})
+		// Two stars match every path; an action's path holds no pattern.
+		rules := []allowed{{request{"GET", "**"}}, {request{"HEAD", "**"}}}
+		for _, action := range a.Actions {
+			rules = append(rules, allowed{request(action)})
+		}
+		sites = append(sites, endpoint{Host: a.Host, Port: a.Port, Protocol: "rest", Enforcement: enforce, Rules: rules, AllowedIPs: addresses})
+		asked.Endpoints.Include = append(asked.Endpoints.Include, a.Host)
 	}
-	if len(allowed) > 0 {
-		add("allowed", allowed...)
+	if len(sites) > 0 {
+		add("allowed", sites...)
+		p.Middleware = map[string]hook{gateName: asked}
 	}
 	return p
 }
@@ -97,8 +128,8 @@ func (e *Engine) write(name string, n engine.Network) (policy, string, error) {
 }
 
 // enforced reads back the policy that OpenShell applies to a guest, and fails if
-// any endpoint is not on enforce or is not one of those in want. A nil want asks
-// for the first only.
+// any endpoint is not on enforce, if the gate is not asked about a website, or if
+// the limits are not those in want. A nil want leaves out the last.
 func (e *Engine) enforced(ctx context.Context, name string, want *policy) error {
 	out, err := e.command(ctx, "openshell", "policy", "get", name, "--full", "-o", "json")
 	if err != nil {
@@ -111,8 +142,12 @@ func (e *Engine) enforced(ctx context.Context, name string, want *policy) error 
 	if err := json.Unmarshal(out, &got); err != nil {
 		return fmt.Errorf("read the limits of %s back: %w", name, err)
 	}
+	gated := got.Policy.Middleware[gateName]
 	for _, r := range got.Policy.Network {
 		for _, p := range r.Endpoints {
+			if p.Host != HostName && (gated.Middleware != gateName || gated.OnError != "fail_closed" || !slices.Contains(gated.Endpoints.Include, p.Host)) {
+				return fmt.Errorf("OpenShell would not ask Bulkhead about what %s requests from %s", name, p.Host)
+			}
 			if p.Enforcement != enforce {
 				return fmt.Errorf("OpenShell would not block what %s may not do at %s:%d: the endpoint is on %q, not %q", name, p.Host, p.Port, p.Enforcement, enforce)
 			}

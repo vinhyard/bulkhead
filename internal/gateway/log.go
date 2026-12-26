@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/vinhyard/bulkhead/internal/ledger"
+	"github.com/vinhyard/bulkhead/internal/policy"
 )
 
 // Kind says what a log entry records.
@@ -32,6 +33,12 @@ const (
 	Stopped Kind = "stopped"
 	// Recovered closes a line that a crash cut off.
 	Recovered Kind = "recovered"
+	// Web is a request a guest may send to a website, logged before it leaves.
+	Web Kind = "web"
+	// WebRefused is a web request or a connection that was not let out.
+	WebRefused Kind = "web-refused"
+	// Profile is a change of what a run may reach, logged before it holds.
+	Profile Kind = "profile"
 )
 
 // Entry is one line of the log. Seq counts from 1, and Prev is the SHA-256 of
@@ -48,6 +55,12 @@ type Entry struct {
 	Request int64  `json:"request,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 
+	// Rules are a run's from this entry on.
+	Rules *policy.Rules `json:"rules,omitempty"`
+
+	// Host and Port are those of a Web or WebRefused.
+	Host   string            `json:"host,omitempty"`
+	Port   int               `json:"port,omitempty"`
 	Method string            `json:"method,omitempty"`
 	Path   string            `json:"path,omitempty"`
 	Header map[string]string `json:"header,omitempty"`

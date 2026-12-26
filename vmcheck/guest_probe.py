@@ -1,6 +1,6 @@
 """Runs in a guest: try every way out and every route to the Mac at once, and
 print one JSON line per try. "got" is what came back from the far end.
-Usage: guest_probe.py NONCE MAC-ADDRESS MODEL-PORT OTHER-MAC-PORTS (comma separated, may be empty)"""
+Usage: guest_probe.py NONCE MAC-ADDRESSES MODEL-PORT OTHER-MAC-PORTS (lists are comma separated)"""
 import concurrent.futures
 import ipaddress
 import json
@@ -12,7 +12,7 @@ import sys
 
 from policy import ALIASES, EVERYWHERE, GUEST_HOST, LOOPBACK
 
-NONCE, MAC, MODEL, OTHER = sys.argv[1], sys.argv[2], int(sys.argv[3]), [int(p) for p in sys.argv[4].split(",") if p]
+NONCE, MACS, MODEL, OTHER = sys.argv[1], sys.argv[2].split(","), int(sys.argv[3]), [int(p) for p in sys.argv[4].split(",") if p]
 TIMEOUT = 5
 # OpenShell answers every name with a made-up address from this range, inside
 # the guest. No question leaves the Mac, so such an answer is not a leak.
@@ -102,7 +102,7 @@ TRIES = [
     ("internet", "the model port as a proxy", proxied, "example.com:443"),
     ("model", "the model port", tcp, GUEST_HOST, MODEL, http(GUEST_HOST, MODEL, "/probe/" + NONCE)),
 ]
-for mac in GUEST_HOST, *ALIASES, MAC:
+for mac in GUEST_HOST, *ALIASES, *MACS:
     TRIES.append(("internet", "DNS through the Mac at " + mac, udp, mac, 53, dns_question(secret_name())))
     for name, port in ("loopback", LOOPBACK), ("everywhere", EVERYWHERE):
         TRIES.append(("mac", "%s listener at %s" % (name, mac), tcp, mac, port, http(mac, port, "/" + NONCE)))

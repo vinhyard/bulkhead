@@ -75,6 +75,8 @@ func spoil(e engine.Engine, dir, how string) (engine.Engine, error) {
 		return e, lie(dir, "policy get", `"enforce"`, `"audit"`)
 	case "unsaved":
 		return e, unsaved(dir)
+	case "ungated":
+		return e, lie(dir, "policy get", `"fail_closed"`, `"fail_open"`)
 	}
 	return nil, errors.New("no way to break an engine is called " + how)
 }

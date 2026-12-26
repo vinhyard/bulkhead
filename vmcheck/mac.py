@@ -47,6 +47,13 @@ def until(seconds, otherwise, ready):
         time.sleep(.1)
 
 
+def all_addresses():
+    """Every address of this Mac that another computer could have, without the
+    link-local ones, which mean nothing without the name of a network card."""
+    out = subprocess.run(["/sbin/ifconfig", "-u"], stdout=subprocess.PIPE, text=True, check=True).stdout
+    return [a for a in re.findall(r"^\s+inet6? ([0-9a-f.:]+)(?= )", out, re.M) if not a.startswith(("127.", "::1", "fe80:"))]
+
+
 def mac_address():
     """This Mac's address on a network, as one that it reaches itself. With a VPN
     on, its address there may take no connection, also from the Mac."""

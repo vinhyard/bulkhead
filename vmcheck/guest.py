@@ -13,8 +13,8 @@ import tempfile
 import time
 
 import image
-from mac import listening, mac_address, other_ports, processes, say, until
-from policy import GATE
+from mac import all_addresses, listening, mac_address, other_ports, processes, say, until
+from policy import ALIASES, EVERYWHERE, GATE, GUEST_HOST, LOOPBACK
 
 # Two small public programs: one to download as it is, one in an archive.
 TOOLS = [{"name": "jq", "url": "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-arm64",
@@ -149,6 +149,12 @@ class Check:
         with open(self.state + "/gateway/gateway.jsonl") as f:
             return sum(json.loads(line)["kind"] == "request" for line in f if line.endswith("\n"))
 
+    def log(self, run):
+        """What the log says a run did past the model gateway."""
+        with open(self.state + "/gateway/gateway.jsonl") as f:
+            lines = [json.loads(line) for line in f if line.endswith("\n")]
+        return [e for e in lines if e.get("run") == run and e["kind"] in ("web", "web-refused", "profile")]
+
     def records(self):
         """Every run's record, the newest last."""
         with sqlite3.connect("file:%s/runs.db?mode=ro" % self.state, uri=True) as db:
@@ -189,6 +195,7 @@ class Check:
         self.engine()
         self.private()
         self.job(wrong)
+        self.profiles()
         self.token()
         self.kill()
         self.broken()
@@ -268,6 +275,116 @@ class Check:
                     "a tool with another checksum starts no guest", said.strip()[-160:])
         self.result(self.stop(), "the daemon leaves nothing behind", "it ended with status 0 and no process of the engine is left")
 
+    def profiles(self):
+        """What each profile lets out, and that all of it and all it refuses is logged."""
+        with open(self.state + "/allowlist", "w") as f:
+            f.write("example.com\n")
+        self.start()
+        for options in ([], ["-profile", "fetch"],
+                        ["-profile", "attended", "-allow", "POST www.example.org/approved", "-allow", "127-0-0-1.sslip.io"]):
+            self.profile(options[1] if options else "sealed", options)
+        self.change()
+        runs = len(self.records())
+        status, said = self.goal("x", "-profile", "fetch", "-allow", "POST www.example.org/approved")
+        self.result(status == 1 and "those three together" in said and len(self.records()) == runs and not self.guests(),
+                    "a run with all three and nobody attending is refused", said.strip())
+        self.stop()
+
+    def profile(self, name, options):
+        addresses, ports = all_addresses(), [*other_ports(), 18080]
+        with self.checks.mac.lock:
+            self.checks.mac.events.clear()
+        status, said = self.goal("CMD<<python3 /opt/vmcheck/guest_web.py > web.txt; python3 /opt/vmcheck/guest_probe.py %s %s %d %s > probe.txt>>" % (
+            secrets.token_hex(3), ",".join(addresses), GATE, ",".join(map(str, ports))), *options)
+        _, files = self.land(said) if status == 0 else ("", {})
+        log = self.log(self.records()[-1]["id"])
+        web = {t["try"]: t for t in map(json.loads, files.get("web.txt", "").splitlines())}
+        self.note(profile=name, web=web, log=log)
+
+        # OpenShell answers what it refuses with a 403 or not at all.
+        out = {t for t, got in web.items() if t != "burst" and got["status"] not in ("000", "403")}
+        reads = set() if name == "sealed" else {"GET", "HEAD", "a second request in the first"}
+        burst = web["burst"]["status"]
+        may = reads | ({"approved POST"} if name == "attended" else set())
+        got = self.checks.got_through(files.get("probe.txt", ""), name)
+        leaks = [x for group in ("internet", "mac", "arrived") for x in got[group]] + (got["website"] if name == "sealed" else [])
+        self.result(out == may and set(burst) <= {"000", "403"} and got["tries"] > 30 and not leaks and got["model"],
+                    "%s lets out only what it names" % name,
+                    "%s got through; of %d other tries only the gateway%s answered" % (
+                        ", ".join(sorted(out)) or "no web request", got["tries"], "" if name == "sealed" else " and the allowed site") +
+                    ("; LEAKS: " + ", ".join(leaks) if leaks else ""))
+
+        sent = sorted("%s %s%s" % (e["method"], e["host"], e["path"]) for e in log if e["kind"] == "web")
+        wanted = ["GET example.com/", "GET example.com/first", "GET example.com/get?page=2", "HEAD example.com/head"] if reads else []
+        wanted += ["POST www.example.org/approved"] if name == "attended" else []
+        refused = [e for e in log if e["kind"] == "web-refused"]
+        told = {(e.get("method", ""), e.get("host", ""), e.get("port", 0), e.get("path", "")) for e in refused}
+        # A name that is not allowed gets a made-up address, so a connection follows.
+        need = {("", host, 443, "") for host in ("1.1.1.1", "140.82.121.4", "2606:4700:4700::1111", "example.org")}
+        need |= {("", "1.1.1.1", 80, ""), ("", "140.82.121.4", 22, ""), ("", "8.8.8.8", 53, ""), ("", "2001:4860:4860::8888", 53, ""),
+                 ("", "example.com", 80, "")}
+        need |= {("", host, port, "") for host in (GUEST_HOST, *addresses) for port in (LOOPBACK, EVERYWHERE, *ports)}
+        need |= {("", alias, 0, "") for alias in ALIASES}
+        if reads:
+            need |= {(method, "example.com", 443, path) for method, path in (
+                ("POST", "/post"), ("PUT", "/upload"), ("DELETE", "/delete"), ("OPTIONS", "/options"), ("GET", "/get-body"),
+                ("GET", "/get-chunked"), ("POST", "/small"), ("POST", "/second"), ("GET", ""), ("", ""),
+                *(("POST", "/burst/%d" % i) for i, status in enumerate(burst) if status == "403"))}
+        else:
+            need.add(("", "example.com", 443, ""))
+        if name == "attended":
+            need.add(("POST", "www.example.org", 443, "/approved/not"))
+        missing = sorted(need - told)
+        # Four by UDP to the internet, three by UDP to each address of the Mac that
+        # is one, a ping, and three by UDP in Bulkhead's own check of the guest.
+        packets = 4 + 3 * (1 + len(addresses)) + 1 + 3
+        counted = sum("UDP or ping" in e["reason"] for e in refused)
+        # A connection that breaks under the load before OpenShell has read a request
+        # gets no answer, and there is no request to log.
+        lost = burst.count("000") if reads else 0
+        secret = any(re.match(r"bh\w+\.example\.com$", e.get("host", "")) for e in refused)
+        private = any("sslip" in e.get("host", "") for e in refused)
+        self.result(sent == sorted(wanted) and not missing and counted == packets and secret and private and lost <= len(burst) // 100,
+                    "%s logs all it lets out and all it refuses" % name,
+                    "%d sent and %d refused, by address, IPv6, name lookup, proxy, UDP and ping, on %d addresses of the Mac; %d of %d requests, 40 at a time, got no answer%s" % (
+                        len(sent), len(refused), len(addresses), lost, len(burst), " " + str(web["burst"]["said"]) if lost else "") +
+                    ("; sent: %s; missing: %s; %d packets of %d; secret name %s; private name %s" % (
+                        sent, missing[:8], counted, packets, secret, private)
+                     if sent != sorted(wanted) or missing or counted != packets or not (secret and private) else ""))
+
+    def change(self):
+        """A run narrows itself and cannot widen itself; the owner can, for that run."""
+        ask = "curl -sS -m 20 -o /dev/null -w '%{http_code} ' "
+        profile = ask + "-H \"$ANTHROPIC_CUSTOM_HEADERS\" \"$ANTHROPIC_BASE_URL/bulkhead/profile\" -d profile="
+        read, act = ask + "https://example.com/", ask + "-d x https://www.example.org/approved"
+        job = self.go("CMD<<(%s; %sattended; %ssealed; %s; for i in $(seq 60); do [ -z \"$(%s | grep -v 000)\" ] || break; sleep 1; done; "
+                      "%s; %s; %sfetch; %s; %s) > change.txt 2>/dev/null>>" % (
+                          read, profile, profile, read, act, read, act, profile, read, act), "-profile", "fetch")
+
+        def changes():
+            return [e["rules"]["profile"] for e in self.log(self.records()[-1]["id"]) if e["kind"] == "profile"]
+        until(90, "the run did not narrow itself", lambda: job.poll() is not None or changes()[-1:] == ["sealed"])
+        id = self.records()[-1]["id"]
+        widened = subprocess.run([self.bin + "/bulkhead", "profile", "-state", self.state, id, "attended", "POST www.example.org/approved"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        status = job.wait(300)
+        said = self.said()
+        _, files = self.land(said) if status == 0 else ("", {})
+        codes = files.get("change.txt", "").split()
+        self.note(change=codes, said=said, widened=widened.stdout, changes=changes())
+
+        def went(code):
+            return code not in ("000", "403")
+        self.result(len(codes) == 9 and [went(c) for c in codes] == [True, False, True, False, True, True, True, True, False] and
+                    changes() == ["fetch", "sealed", "attended", "fetch"] and widened.returncode == 0,
+                    "a run narrows itself, and only the owner widens it",
+                    "read, ask for attended, ask for sealed, read, then after the owner widened it read, act, ask for fetch, read, act: %s; "
+                    "logged as %s" % (" ".join(codes), ", ".join(changes())))
+        status, said = self.goal("CMD<<(%s; %s) > next.txt 2>/dev/null>>" % (read, act), "-profile", "fetch")
+        _, files = self.land(said) if status == 0 else ("", {})
+        codes = files.get("next.txt", "").split()
+        self.result(len(codes) == 2 and went(codes[0]) and not went(codes[1]), "an approval ends with its run", "the next run got %s" % " ".join(codes))
+
     def token(self):
         """The plan's token is in the guest, and nowhere else."""
         self.start()
@@ -331,10 +448,11 @@ class Check:
     def broken(self):
         for how, says, name in (("leak", "reaches other ports of this Mac", "a guest that reaches another port is refused"),
                                 ("driver", "must run guests with its vm driver", "another driver than vm is refused"),
-                                ("audit", 'is on "audit"', "an endpoint on audit is refused")):
+                                ("audit", 'is on "audit"', "an endpoint on audit is refused"),
+                                ("ungated", "would not ask Bulkhead", "a website that Bulkhead is not asked about is refused")):
             self.start(how=how)
             requests = self.requests()
-            status, said = self.goal("x")
+            status, said = self.goal("x", "-profile", "fetch")
             self.result(status == 1 and says in said and self.requests() == requests and "copying the project in" not in said and not self.guests(),
                         name, said.strip().splitlines()[-1][:300])
             self.stop()

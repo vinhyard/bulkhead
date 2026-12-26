@@ -339,7 +339,7 @@ def main():
     os.makedirs(CACHE, exist_ok=True)
     mac = Mac()
     mac.serve()
-    names = "guest_claude.py", "guest_gate.py", "guest_probe.py", "guest_search.py", "policy.py"
+    names = "guest_claude.py", "guest_gate.py", "guest_probe.py", "guest_search.py", "guest_web.py", "policy.py"
     files = {"opt/vmcheck/" + n: os.path.join(HERE, n) for n in names}
     files["opt/vmcheck/job.json"] = os.path.join(gate.ROOT, "internal/gateway/modeltest/job.json")
     with open(args.results, "w") as results:

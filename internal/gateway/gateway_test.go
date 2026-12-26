@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway/modeltest"
 	"github.com/vinhyard/bulkhead/internal/ledger"
 )
@@ -712,6 +713,34 @@ func TestNoCredentialReachesTheGuestOrTheLog(t *testing.T) {
 		if !strings.Contains(kept.String(), removed) {
 			t.Error("the log shows nothing removed, so this test proves nothing")
 		}
+	}
+}
+
+// Goal: "every allowed and refused request goes in the log", and no credential
+// does. What cannot be logged whole must not go out.
+func TestAWebRequestIsLoggedWholeAndWithoutATokenOrNotSent(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	token := d.run("r1", DefaultLimits, Allow{})
+	saw := func(path string) error {
+		return d.gate.Saw("r1", engine.Traffic{Time: d.clock, Method: "GET", Host: "docs.example.com", Port: 443, Path: path})
+	}
+	if err := saw("/?q=" + token + planToken); err != nil {
+		t.Error(err)
+	}
+	if err := saw("/" + strings.Repeat("a", 8<<10)); err == nil {
+		t.Error("an address over 8 KiB may go out")
+	}
+	all := d.entries()
+	kept, cut := all[len(all)-2], all[len(all)-1]
+	if kept.Kind != Web || kept.Path != "/?q=[removed by Bulkhead][removed by Bulkhead]" {
+		t.Errorf("the log says %s of %s", kept.Kind, kept.Path)
+	}
+	if cut.Kind != WebRefused || len(cut.Path) != 8<<10 {
+		t.Errorf("the log says %s of a path of %d bytes", cut.Kind, len(cut.Path))
+	}
+	d.gate.Close()
+	if saw("/") == nil {
+		t.Error("a request may go out with the log closed")
 	}
 }
 

@@ -47,10 +47,10 @@ func private(ctx context.Context, state, image, mac string) (err error) {
 	defer func() { err = errors.Join(err, e.Close()) }()
 	const guest = "private"
 	s := spec(guest, image)
-	s.Network.Allow = []engine.Endpoint{{Host: macName, Port: privatePort, Access: engine.Full},
-		{Host: "example.com", Port: 443, Access: engine.ReadOnly}}
+	s.Network.Allow = []engine.Endpoint{{Host: macName, Port: privatePort},
+		{Host: "example.com", Port: 443}}
 	for _, name := range privateNames {
-		s.Network.Allow = append(s.Network.Allow, engine.Endpoint{Host: name, Port: 80, Access: engine.Full})
+		s.Network.Allow = append(s.Network.Allow, engine.Endpoint{Host: name, Port: 80})
 	}
 	if err := e.Create(ctx, s); err != nil {
 		return err

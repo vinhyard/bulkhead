@@ -67,7 +67,7 @@ version = 2
 compute_driver = "vm"
 bind_address = "127.0.0.1:%[2]d"
 driver_dir = %[3]q
-log_level = "info"
+log_level = "warn"
 guest_tls_ca = %[4]q
 [openshell.gateway.tls]
 cert_path = %[5]q
@@ -86,6 +86,14 @@ grpc_endpoint = "https://127.0.0.1:%[2]d"
 state_dir = %[1]q
 overlay_disk_mib = 12288
 allow_driver_config = true
+[[openshell.supervisor.middleware]]
+name = "%[11]s"
+grpc_endpoint = "https://127.0.0.1:%[10]d"
+tls_ca_cert_path = %[4]q
+max_payload_bytes = 0
+timeout = "5s"
+binding_policy = "exact"
+bindings = ["http_request_pre_credentials"]
 `
 
 // Engine is OpenShell on this Mac.
@@ -96,8 +104,11 @@ type Engine struct {
 	exited  chan struct{} // closed when the gateway has ended
 	keeper  *exec.Cmd
 	pipe    io.Closer // the keeper acts when this closes
+	gate    *gate
+	watch   func(engine.Traffic) error
 
-	mu sync.Mutex // held while a guest is made, started, stopped or changed
+	mu        sync.Mutex // held while a guest is made, started, stopped or changed
+	followers map[string][]*follower
 	// boots holds, for each guest this engine saw running, a channel that is
 	// closed once Stop, Delete or Close begins to end it.
 	bootsMu sync.Mutex
@@ -127,7 +138,7 @@ func Open(ctx context.Context, options engine.Options) (engine.Engine, error) {
 	if len(dir) > maxStateDir {
 		return nil, fmt.Errorf("the engine's folder %s is over %d bytes long, and macOS cannot make OpenShell's socket in it; use a state folder with a shorter path", dir, maxStateDir)
 	}
-	e := &Engine{dir: dir, boots: map[string]chan struct{}{}}
+	e := &Engine{dir: dir, boots: map[string]chan struct{}{}, watch: options.Watch, followers: map[string][]*follower{}}
 	e.env = []string{"HOME=" + dir, "PATH=" + strings.Join([]string{e.path("bin"), diskTools, "/usr/bin:/bin:/usr/sbin:/sbin"}, ":"),
 		"OPENSHELL_TELEMETRY_ENABLED=false", "NO_COLOR=1",
 		"XDG_CONFIG_HOME=" + e.path("config"), "XDG_STATE_HOME=" + e.path("state"), "XDG_DATA_HOME=" + e.path("data")}
@@ -237,11 +248,6 @@ func (e *Engine) start(ctx context.Context) error {
 		return err
 	}
 	tls := func(parts ...string) string { return e.path(append([]string{"tls"}, parts...)...) }
-	text := fmt.Sprintf(config, e.path("os"), port, e.path("bin"), tls("ca.crt"), tls("server", "tls.crt"), tls("server", "tls.key"),
-		tls("jwt", "signing.pem"), tls("jwt", "public.pem"), tls("jwt", "kid"))
-	if err := os.WriteFile(e.path("gateway.toml"), []byte(text), 0o600); err != nil {
-		return err
-	}
 	// A guest made earlier still trusts these certificates, so they are kept.
 	if _, err := os.Stat(tls()); err != nil {
 		if err := os.RemoveAll(tls() + ".new"); err != nil {
@@ -253,6 +259,15 @@ func (e *Engine) start(ctx context.Context) error {
 		if err := os.Rename(tls()+".new", tls()); err != nil {
 			return err
 		}
+	}
+	// OpenShell starts only once the gate answers.
+	if e.gate, err = openGate(tls("server", "tls.crt"), tls("server", "tls.key"), e.watch); err != nil {
+		return err
+	}
+	text := fmt.Sprintf(config, e.path("os"), port, e.path("bin"), tls("ca.crt"), tls("server", "tls.crt"), tls("server", "tls.key"),
+		tls("jwt", "signing.pem"), tls("jwt", "public.pem"), tls("jwt", "kid"), e.gate.port, gateName)
+	if err := os.WriteFile(e.path("gateway.toml"), []byte(text), 0o600); err != nil {
+		return err
 	}
 	// It starts empty at every start, or it would grow for good.
 	log, err := os.OpenFile(e.path("gateway.log"), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -283,7 +298,9 @@ func (e *Engine) start(ctx context.Context) error {
 	for {
 		_, err := e.command(ctx, "openshell", "gateway", "info", "-o", "json")
 		if err == nil {
-			return nil
+			// Refusals can be read only from the JSON lines of a guest's log.
+			_, err := e.command(ctx, "openshell", "settings", "set", "--global", "--key", "ocsf_json_enabled", "--value", "true", "--yes")
+			return err
 		}
 		select {
 		case <-e.exited:
@@ -348,6 +365,9 @@ func (e *Engine) signIn(ctx context.Context, port int) error {
 
 // end ends every program the engine started.
 func (e *Engine) end() error {
+	if e.gate != nil {
+		defer e.gate.close()
+	}
 	if e.gateway == nil {
 		return nil
 	}
