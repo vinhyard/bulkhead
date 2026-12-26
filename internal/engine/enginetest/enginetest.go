@@ -190,7 +190,11 @@ func (c *checker) kept(when string) {
 }
 
 func (c *checker) stopAndStart() {
-	c.endsCommand("the end of its context", context.Canceled, func(cancel func()) error { cancel(); return nil })
+	c.endsCommand("the end of its context", context.Canceled, func(cancel func()) error {
+		c.beside()
+		cancel()
+		return nil
+	})
 	_, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
 	c.want("run a command after one was cut off by its context", err, engine.ErrNotRunning)
 	c.want("start a guest whose command was cut off", c.engine.Start(c.ctx, c.spec.Name), nil)
@@ -212,6 +216,40 @@ func (c *checker) stopAndStart() {
 	c.kept("after stop and start")
 }
 
+// patience is how long a command may take to begin and to end, and how long calls that
+// have little to do may take.
+const patience = 30 * time.Second
+
+// beside checks that a running command holds up no other call. The project must have
+// been copied in.
+func (c *checker) beside() {
+	ended := make(chan error, 1)
+	go func() {
+		file := c.folder + "/project/src/main.go"
+		var read, copied bytes.Buffer
+		status, err := c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat", file}, Stdout: &read})
+		if err != nil || status != 0 || read.String() != "package main\n" {
+			err = fmt.Errorf("a second command got %q, status %d, error %v", read.String(), status, err)
+		}
+		if failed := c.engine.CopyOut(c.ctx, c.spec.Name, file, &copied, 13); failed != nil {
+			err = errors.Join(err, fmt.Errorf("copy a file out: %w", failed))
+		}
+		docs := engine.Network{Allow: []engine.Endpoint{{Host: "docs.example.com", Port: 443}}}
+		if failed := c.engine.SetNetwork(c.ctx, c.spec.Name, docs); failed != nil {
+			err = errors.Join(err, fmt.Errorf("change the guest's limits: %w", failed))
+		}
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
+		if err != nil {
+			c.fail("beside a running command: %w", err)
+		}
+	case <-time.After(patience):
+		c.fail("a running command held up another call for %s", patience)
+	}
+}
+
 // firstWrite is a writer that says when something was first written to it.
 type firstWrite struct {
 	once sync.Once
@@ -227,7 +265,6 @@ func (w *firstWrite) Write(p []byte) (int, error) {
 // want when end stops or deletes the guest, or cancels the command's context. The
 // project must have been copied in.
 func (c *checker) endsCommand(what string, want error, end func(cancel func()) error) {
-	const patience = 30 * time.Second
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	// tail -f prints the file and then waits for more, so its first output

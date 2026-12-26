@@ -31,7 +31,8 @@ const (
 	maxNames = 20_000
 )
 
-// ErrRefused means a patch broke a rule. Nothing of it reached the project.
+// ErrRefused means a patch broke a rule, or the guest could not make one. Nothing of
+// it reached the project, and the guest may know why.
 var ErrRefused = errors.New("patch refused")
 
 func refuse(format string, args ...any) error {

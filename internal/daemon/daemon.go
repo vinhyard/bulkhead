@@ -1,8 +1,9 @@
 // Package daemon is the long-running half of Bulkhead. It owns the engine, the
-// run records, the gateway and the runs; the broker will listen from here too.
+// run records, the gateway, the runs and what they ask of the owner.
 //
-// Other programs of the same user reach it through a socket in the state folder.
-// A guest cannot: it reaches one port of the Mac, which is the gateway's.
+// Other programs of the same user reach it through a socket in the state folder,
+// and that is where the owner decides. A guest cannot: it reaches one port of the
+// Mac, which is the gateway's.
 package daemon
 
 import (
@@ -20,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/broker"
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/image"
@@ -52,6 +54,8 @@ type Options struct {
 	Forwarding func() (bool, error)
 	Keep       time.Duration
 	Taking     time.Duration
+	// Tools are the definitions of the guests' tools, as broker.Definitions.
+	Tools []byte
 }
 
 // GatewayLog is where a daemon with this state folder keeps the gateway's log.
@@ -78,9 +82,17 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 		return err
 	}
 	defer func() { err = errors.Join(err, records.Close()) }()
+	if o.Tools == nil {
+		o.Tools = broker.Definitions
+	}
+	tools, err := broker.OpenTools(filepath.Join(state, "tools.json"), o.Tools)
+	if err != nil {
+		return err
+	}
 	// The runner logs what guests do on the network, so the engine needs it first.
 	// It is whole before there is a run, and until then it takes no traffic.
-	runner := &run.Runner{Name: o.Engine, Records: records, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Taking: o.Taking, Image: o.Image, Forwarding: o.Forwarding}
+	runner := &run.Runner{Name: o.Engine, Records: records, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Taking: o.Taking,
+		Tools: tools, Image: o.Image, Forwarding: o.Forwarding}
 	guests, err := engines.Open(ctx, o.Engine, engine.Options{StateDir: filepath.Join(state, "engine"), Watch: runner.Watch})
 	if err != nil {
 		return err
@@ -90,7 +102,8 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 		o.Upstream = gateway.Anthropic
 	}
 	model, err := gateway.Open(ctx, gateway.Config{Dir: GatewayLog(state), Ledger: records,
-		Upstream: o.Upstream, Key: o.Key, PlanToken: o.PlanToken, Day: o.Day, Narrow: runner.Narrow})
+		Upstream: o.Upstream, Key: o.Key, PlanToken: o.PlanToken, Day: o.Day, Narrow: runner.Narrow,
+		Tools: (&broker.Server{Tools: tools, Do: runner.Call}).Serve})
 	if err != nil {
 		return err
 	}
@@ -136,7 +149,11 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 		<-tidied
 	}()
 	return serve(ctx, state, runner, served, func() {
-		fmt.Fprintf(out, "bulkhead daemon ready, engine %s, gateway on %s\n", o.Engine, port.Addr())
+		says := fmt.Sprintf("bulkhead daemon ready, engine %s, gateway on %s\n", o.Engine, port.Addr())
+		for _, q := range tools.Changed() {
+			says += q.Headline() + "; see: bulkhead asks\n"
+		}
+		io.WriteString(out, says)
 	})
 }
 
@@ -203,6 +220,22 @@ func serve(ctx context.Context, state string, runner *run.Runner, gatewayEnded c
 	})
 	mux.HandleFunc("GET /day", func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(runner.Gateway.Today())
+	})
+	mux.HandleFunc("GET /asks", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(runner.Asks())
+	})
+	mux.HandleFunc("POST /decide", func(w http.ResponseWriter, q *http.Request) {
+		var verdict run.Verdict
+		err := json.NewDecoder(http.MaxBytesReader(w, q.Body, 1<<20)).Decode(&verdict)
+		var said string
+		if err == nil {
+			said, err = runner.Decide(q.Context(), verdict)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, said)
 	})
 	mux.HandleFunc("POST /profile", func(w http.ResponseWriter, q *http.Request) {
 		var asked change
@@ -295,6 +328,33 @@ func Today(ctx context.Context, state string) (gateway.Day, error) {
 	defer r.Body.Close()
 	var day gateway.Day
 	return day, json.NewDecoder(r.Body).Decode(&day)
+}
+
+// Asks lists what waits for the owner.
+func Asks(ctx context.Context, state string) ([]broker.Request, error) {
+	r, err := call(ctx, state, http.MethodGet, "/asks", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Body.Close()
+	var all []broker.Request
+	return all, json.NewDecoder(r.Body).Decode(&all)
+}
+
+// Decide tells the daemon the owner's verdict on one request, and returns what came
+// of it.
+func Decide(ctx context.Context, state string, verdict run.Verdict) (string, error) {
+	body, err := json.Marshal(verdict)
+	if err != nil {
+		return "", err
+	}
+	r, err := call(ctx, state, http.MethodPost, "/decide", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer r.Body.Close()
+	said, err := io.ReadAll(r.Body)
+	return string(said), err
 }
 
 // ErrNoDaemon means that no daemon runs with the state folder.

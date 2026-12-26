@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import time
 
+import asks
 import gate
 import guest
 import image
@@ -325,6 +326,7 @@ def main():
     parser.add_argument("--only-gate", action="store_true", help="run only check 6, Bulkhead's gateway")
     parser.add_argument("--only-guest", action="store_true", help="run only check 7, whole runs in guests")
     parser.add_argument("--only-runs", action="store_true", help="run only check 8, stopping and resuming runs")
+    parser.add_argument("--only-asks", action="store_true", help="run only check 9, what a guest may ask")
     parser.add_argument("--results", default="vmcheck-results.jsonl", help="file for every single try")
     args = parser.parse_args()
     reason = refuse()
@@ -339,12 +341,13 @@ def main():
     os.makedirs(CACHE, exist_ok=True)
     mac = Mac()
     mac.serve()
-    names = "guest_claude.py", "guest_gate.py", "guest_probe.py", "guest_search.py", "guest_web.py", "policy.py"
+    names = "guest_call.py", "guest_claude.py", "guest_gate.py", "guest_probe.py", "guest_search.py", "guest_web.py", "policy.py"
     files = {"opt/vmcheck/" + n: os.path.join(HERE, n) for n in names}
     files["opt/vmcheck/job.json"] = os.path.join(gate.ROOT, "internal/gateway/modeltest/job.json")
     with open(args.results, "w") as results:
         checks = Checks(mac, image.build(CACHE, files), results)
-        if not args.only_guest and not args.only_runs:
+        only = args.only_gate or args.only_guest or args.only_runs or args.only_asks
+        if args.only_gate or not only:
             checks.shell = OpenShell(CACHE)
             try:
                 if not args.only_gate:
@@ -355,10 +358,12 @@ def main():
                 gate.check(checks)
             finally:
                 checks.shell.close()
-        if not args.only_gate and not args.only_runs:
+        if args.only_guest or not only:
             guest.check(checks)
-        if not args.only_gate and not args.only_guest:
+        if args.only_runs or not only:
             life.check(checks)
+        if args.only_asks or not only:
+            asks.check(checks)
         say("every guest, process and temporary file is gone")
     return 1 if checks.failed else 0
 

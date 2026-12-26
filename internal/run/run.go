@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/broker"
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
@@ -55,10 +56,14 @@ type Runner struct {
 	PlanToken string
 	// State is the daemon's folder.
 	State string
-	// Keep is how long the guest of a stopped run stays.
+	// Keep is how long the guest of a stopped run stays, and how long a guest at work
+	// waits for the owner.
 	Keep time.Duration
 	// Taking is how long a patch may take. After that the run has none.
 	Taking time.Duration
+	// Tools are what guests may call, and Desk holds what they ask of the owner.
+	Tools *broker.Tools
+	Desk  broker.Desk
 	// Image returns the image for guests, and makes it first if needed.
 	Image func(context.Context) (string, error)
 	// Forwarding reports whether the Mac passes traffic between its networks.
@@ -194,7 +199,7 @@ func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (l
 	if err := r.mayStart(); err != nil {
 		return ledger.Run{}, err
 	}
-	allowed, err := r.allowlist(q.Rules.Profile)
+	allowed, err := r.allowlist(q.Rules)
 	if err != nil {
 		return ledger.Run{}, err
 	}
@@ -236,7 +241,7 @@ func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (l
 	}
 
 	record := ledger.Run{ID: id, Project: project.GitDir, Commit: commit, Goal: q.Goal, Details: q.Details, Model: q.Model,
-		Profile: string(q.Rules.Profile), Approved: q.Rules.Approved, Engine: r.Name, Guest: "run-" + id, State: ledger.Running, Created: time.Now(), Limits: q.Limits,
+		Profile: string(q.Rules.Profile), Approved: q.Rules.Approved, NoList: q.Rules.NoList, Engine: r.Name, Guest: "run-" + id, State: ledger.Running, Created: time.Now(), Limits: q.Limits,
 		Require: q.Require, Fixes: q.Fixes}
 	if err := r.Records.Add(ctx, record); err != nil {
 		return ledger.Run{}, err
@@ -280,8 +285,8 @@ func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) 
 		return ledger.Run{}, err
 	}
 	// Only its owner resumes a run, so it goes by the allowlist as it is now.
-	rules := policy.Rules{Profile: policy.Profile(before.Profile), Approved: before.Approved}
-	allowed, err := r.allowlist(rules.Profile)
+	rules := policy.Rules{Profile: policy.Profile(before.Profile), Approved: before.Approved, NoList: before.NoList}
+	allowed, err := r.allowlist(rules)
 	if err != nil {
 		return ledger.Run{}, err
 	}
@@ -315,7 +320,7 @@ func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) 
 		return ledger.Run{}, err
 	}
 	j := job{Runner: r, record: record, project: project, daemon: daemon, going: g, cancel: cancel,
-		rules: rules, list: allowed, limits: limits, enough: func(error) {}}
+		rules: rules, list: allowed, limits: limits, denied: record.Denied, enough: func(error) {}}
 	defer j.keepNews(say)()
 	j.say("run " + record.ID + " goes on")
 	r.setLive(&j)

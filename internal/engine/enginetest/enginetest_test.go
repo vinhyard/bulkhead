@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
@@ -301,6 +302,20 @@ func (e leavesCommand) Exec(ctx context.Context, name string, c engine.Command) 
 	}
 }
 
+// oneCommand takes no command while another one runs.
+type oneCommand struct {
+	engine.Engine
+	busy *atomic.Bool
+}
+
+func (e oneCommand) Exec(ctx context.Context, name string, c engine.Command) (int, error) {
+	if !e.busy.CompareAndSwap(false, true) {
+		return 0, errors.New("a command is running")
+	}
+	defer e.busy.Store(false)
+	return e.Engine.Exec(ctx, name, c)
+}
+
 // mountsTheMac has the Mac's files in its guests, at the paths they have there.
 type mountsTheMac struct{ engine.Engine }
 
@@ -393,6 +408,7 @@ func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
 		{func(e engine.Engine) engine.Engine { return cutsInput{e, 4<<20 - 1} }, "cat exactly 4 MiB"},
 		{func(e engine.Engine) engine.Engine { return hidesStop{e} }, "a command running during stop"},
 		{func(e engine.Engine) engine.Engine { return leavesCommand{e} }, "run a command after one was cut off by its context"},
+		{func(e engine.Engine) engine.Engine { return oneCommand{e, new(atomic.Bool)} }, "beside a running command: a second command got"},
 		{func(e engine.Engine) engine.Engine { return mountsTheMac{e} }, "read a file of the Mac by its path there"},
 		{func(e engine.Engine) engine.Engine { return losesFiles{e} }, "after stop and start"},
 		{func(e engine.Engine) engine.Engine { return opensTheMac{e} }, "allow {Host:mac.second.internal Port:22"},

@@ -18,41 +18,8 @@ func Records(state string) string { return filepath.Join(state, "runs.db") }
 
 func patchFile(state, id string) string { return filepath.Join(state, "patches", id+".patch") }
 
-// Collect brings a run's patch out of its guest, checks it and keeps it in the
-// state folder. folder is where CopyIn put the project. The run must not be Done
-// yet: from then on its patch stays as the owner reviews it.
-//
-// secrets are what the guest held and must not come out. A patch that carries one
-// is refused, but a guest can write a secret so that nobody recognizes it.
-func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run, folder string, secrets ...string) error {
-	if run.State == ledger.Done || run.State == ledger.Landed {
-		return fmt.Errorf("run %s is %s, so its patch cannot change", run.ID, run.State)
-	}
-	project, err := Open(ctx, run.Project)
-	if err != nil {
-		return err
-	}
-	file := patchFile(state, run.ID)
-	// A run that went on after a stop left one. If the new patch is refused, the
-	// old one must not pass for it.
-	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	patch, err := takeOut(ctx, e, run.Guest, folder, run.Commit)
-	if err != nil {
-		return err
-	}
-	c, err := project.check(ctx, run.Commit, patch)
-	if err != nil {
-		return err
-	}
-	carries := c.carries(patch, secrets)
-	if err := c.close(); err != nil {
-		return err
-	}
-	if carries {
-		return refuse("it carries a token of the guest")
-	}
+// keep puts a patch in the place of the one before, never half of it.
+func keep(file string, patch []byte) error {
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return err
 	}
@@ -62,12 +29,55 @@ func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run,
 	return os.Rename(file+".new", file)
 }
 
+// Collect brings a run's patch out of its guest, checks it, keeps it in the state
+// folder and returns what is in it. folder is where CopyIn put the project. The run
+// must not be Done yet: from then on its patch stays as the owner reviews it.
+//
+// secrets are what the guest held and must not come out. A patch that carries one
+// is refused, but a guest can write a secret so that nobody recognizes it.
+func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run, folder string, secrets ...string) (Size, error) {
+	if run.State == ledger.Done || run.State == ledger.Landed {
+		return Size{}, fmt.Errorf("run %s is %s, so its patch cannot change", run.ID, run.State)
+	}
+	project, err := Open(ctx, run.Project)
+	if err != nil {
+		return Size{}, err
+	}
+	file := patchFile(state, run.ID)
+	// A run that went on after a stop left one. If the new patch is refused, the
+	// old one must not pass for it.
+	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Size{}, err
+	}
+	patch, err := takeOut(ctx, e, run.Guest, folder, run.Commit)
+	if err != nil {
+		return Size{}, err
+	}
+	c, err := project.check(ctx, run.Commit, patch)
+	if err != nil {
+		return Size{}, err
+	}
+	carries := c.carries(patch, secrets)
+	if err := c.close(); err != nil {
+		return Size{}, err
+	}
+	if carries {
+		return Size{}, refuse("it carries a token of the guest")
+	}
+	return c.size(patch), keep(file, patch)
+}
+
 // checkRun checks a run's kept patch again, so nothing rests on what was found
 // before.
 func checkRun(ctx context.Context, state string, run ledger.Run) (*checked, error) {
-	file, err := os.Open(patchFile(state, run.ID))
+	return checkFile(ctx, patchFile(state, run.ID), run, fmt.Errorf("run %s has no patch", run.ID))
+}
+
+// checkFile checks the patch in a file, and fails with missing if there is none.
+func checkFile(ctx context.Context, name string, run ledger.Run, missing error) (*checked, error) {
+	file, err := os.Open(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("run %s has no patch", run.ID)
+		return nil, missing
 	} else if err != nil {
 		return nil, err
 	}

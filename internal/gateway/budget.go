@@ -29,13 +29,16 @@ type run struct {
 	estimated bool
 	started   time.Time     // when this gateway began to serve it
 	before    time.Duration // the time it had used by then
+	over      context.Context
+	stop      context.CancelFunc // ends over, once the run takes no more requests
 
 	// Guarded by budget.mu.
+	paused   time.Time // since when its clock stands still; zero while it runs
 	spent    ledger.MicroUSD
 	held     ledger.MicroUSD
 	steps    int
-	stopped  error     // why it takes no more requests
-	ended    time.Time // when it stopped; its time stands still from then on
+	stopped  error         // why it takes no more requests
+	took     time.Duration // the time it had used when it stopped, which counts
 	refusals int
 	open     int // requests being read, waiting or at the model
 
@@ -54,9 +57,31 @@ type run struct {
 
 func (r *run) time(now time.Time) time.Duration {
 	if r.stopped != nil {
-		now = r.ended
+		return r.took
+	}
+	return r.worked(now)
+}
+
+// worked is the run's time as its guest sees it, which may go on after the run was
+// stopped.
+func (r *run) worked(now time.Time) time.Duration {
+	if !r.paused.IsZero() {
+		now = r.paused
 	}
 	return r.before + now.Sub(r.started)
+}
+
+func (b *budget) pause(r *run) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r.paused = b.now()
+}
+
+func (b *budget) resume(r *run) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r.started = r.started.Add(b.now().Sub(r.paused))
+	r.paused = time.Time{}
 }
 
 // trouble is why a request was not sent although nothing is wrong with it. The
@@ -255,7 +280,8 @@ func (b *budget) wake() {
 
 // stop ends a run at a limit. b.mu must be held.
 func (b *budget) stop(r *run, limit ledger.Stop, format string, args ...any) error {
-	r.stopped, r.ended = limitError{limit, fmt.Sprintf(format, args...)}, b.now()
+	r.took, r.stopped = r.worked(b.now()), limitError{limit, fmt.Sprintf(format, args...)}
+	r.stop()
 	b.wake()
 	return r.stopped
 }
@@ -266,7 +292,8 @@ func (b *budget) end(r *run, why error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r.stopped == nil {
-		r.stopped, r.ended = why, b.now()
+		r.took, r.stopped = r.worked(b.now()), why
+		r.stop()
 	}
 	b.wake()
 }

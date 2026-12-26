@@ -1,0 +1,58 @@
+[
+  {
+    "name": "ask_user",
+    "description": "Ask the owner of this project one question and wait for the answer, which can take hours. The time limit of your run stands still meanwhile. Ask only what you cannot find out yourself and what would be costly to get wrong. Never ask for a password or a key.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {"type": "string", "description": "The question, with all the owner needs to answer it. Plain text, up to 2000 bytes."}
+      },
+      "required": ["question"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "request_egress",
+    "description": "Ask the owner to let this run reach one more website over HTTPS, and wait for the decision, which can take hours. Without an action it is for reading only, with GET and HEAD requests. An approval holds until the run is over and opens nothing else. If the owner refuses, do without: asking for the same again brings the same answer.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "site": {"type": "string", "description": "The full name of the website, such as docs.example.com, without https:// and without a path."},
+        "action": {"type": "string", "description": "Only for a request that changes something: a method and one exact path, such as POST /v1/items."},
+        "reason": {"type": "string", "description": "What you need it for. Plain text, up to 2000 bytes."}
+      },
+      "required": ["site", "reason"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "submit_result",
+    "description": "Hand in the work when you are done. Bulkhead takes every change to the project's files out as a patch for its owner to review, checks it, and answers what is in it or why it cannot be taken. You may repair that and hand in again. What you change after the last time still counts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "summary": {"type": "string", "description": "What you did, and what the owner should know before using it."},
+        "proof": {
+          "type": "array",
+          "items": {"type": "string", "enum": ["ci", "studio", "mac"]},
+          "description": "The checks the patch still needs because you could not run them here: ci for the project's own hosted checks, studio for a check in Roblox Studio, mac for a build or a check on a real Mac. Empty if it needs none."
+        }
+      },
+      "required": ["summary", "proof"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "propose_memory",
+    "description": "Propose a note for whoever works on this project after you, such as how to run its tests or a trap you fell into. The owner reads it and decides whether it goes into the project, as the file .bulkhead/notes/NAME.md. Proposing one of the same name again replaces it. Do not write into that folder yourself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "description": "A short name of lowercase letters, digits and hyphens, such as running-the-tests."},
+        "text": {"type": "string", "description": "The whole note in Markdown, up to 16000 bytes. It replaces a note of that name."}
+      },
+      "required": ["name", "text"],
+      "additionalProperties": false
+    }
+  }
+]
