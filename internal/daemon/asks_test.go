@@ -167,6 +167,9 @@ func TestAnApprovalOpensOneSiteForOneRun(t *testing.T) {
 		for _, site := range []string{"*", "*.example.org", "", "https://manual.example.org", "manual.example.org/a", "192.168.1.1", "localhost"} {
 			a.wants(t, "request_egress", access(site), "", true)
 		}
+		for action, says := range map[string]string{" /new": "names no method", "POST /" + a.token: "carries a token"} {
+			a.wants(t, "request_egress", map[string]any{"site": "issues.example.org", "action": action, "reason": "To file it."}, says, true)
+		}
 		reaches("before an approval", a)
 		a.wants(t, "request_egress", access("manual.example.org"), "allows this until the run is over: reading anything at https://manual.example.org", false)
 		reaches("after one approval", a, 1, 2)
@@ -478,6 +481,12 @@ func TestAGuestHandsInWhatItDid(t *testing.T) {
 		}
 		a.wants(t, "submit_result", map[string]any{"summary": "Done.", "proof": []string{}}, "leads out of the project", true)
 		if err := os.Remove(filepath.Join(a.folder, "link")); err != nil {
+			t.Error(err)
+		}
+		// What a Git that was killed leaves behind. Its guest can only repair that if it is told.
+		workspacetest.Write(t, a.folder, ".git/index.lock", "", 0o644)
+		a.wants(t, "submit_result", map[string]any{"summary": "Done.", "proof": []string{}}, "index.lock", true)
+		if err := os.Remove(filepath.Join(a.folder, ".git", "index.lock")); err != nil {
 			t.Error(err)
 		}
 		a.wants(t, "submit_result", map[string]any{"summary": claim}, "say which proof", true)

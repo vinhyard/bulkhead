@@ -24,6 +24,7 @@ func TestTheseRulesAreRefused(t *testing.T) {
 		{"a website in fetch", Rules{Profile: Fetch, Approved: []string{"example.org"}}, "the profile fetch takes no approvals"},
 		{"open", Rules{Profile: "open"}, `there is no profile "open"`},
 		{"no profile", Rules{}, `there is no profile ""`},
+		{"an action without a method", Rules{Profile: Attended, Approved: []string{" example.org/new"}}, "names no method"},
 		{"an address with a scheme", Rules{Profile: Attended, Approved: []string{"https://example.org"}}, "name a website as example.com"},
 	} {
 		if _, err := c.rules.Network([]string{"docs.example.com"}, 18080); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), c.says) {

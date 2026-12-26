@@ -43,7 +43,7 @@ type Run struct {
 
 	Limits Limits `json:"limits"`
 	Spent  Spent  `json:"spent"`
-	// Result is what Claude Code said last.
+	// Result is the summary the guest handed in, or else what Claude Code said last.
 	Result string `json:"result,omitempty"`
 	// Problem says why the run did not end as it should, and is empty if it did.
 	Problem string `json:"problem,omitempty"`

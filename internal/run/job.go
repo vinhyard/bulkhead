@@ -241,12 +241,12 @@ func (j *job) work(ctx context.Context) (ending, error) {
 	return ended, nil
 }
 
-// limitTime stops a run once its time is used up. The gateway does that only when a
-// request comes, and a command that never ends makes none. The run's own clock
-// counts, which stands still while the guest waits for the owner.
+// limitTime stops a run once its time is used up, also one that the gateway refuses
+// already. The gateway stops a run only when a request comes, and a command that never
+// ends makes none. The time a guest waits for the owner does not count.
 func (j *job) limitTime(ctx context.Context, stop context.CancelCauseFunc) {
 	for {
-		left := j.record.Limits.Time - j.Gateway.Used(j.record.ID).Time
+		left := j.record.Limits.Time - j.Gateway.Worked(j.record.ID)
 		if left <= 0 {
 			stop(cut{ledger.AtTime, fmt.Sprintf("this run reached its limit of %s", j.record.Limits.Time)})
 			return

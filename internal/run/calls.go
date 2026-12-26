@@ -213,6 +213,9 @@ func (j *job) requestEgress(ctx context.Context, from json.RawMessage) (broker.A
 		}
 		access = method + " " + asked.Site + path
 	}
+	if slices.ContainsFunc(j.secrets(), func(secret string) bool { return strings.Contains(access, secret) }) {
+		return broker.Answer{}, no("the request carries a token of the guest")
+	}
 	reason, err := j.words("reason", asked.Reason)
 	if err != nil {
 		return broker.Answer{}, err

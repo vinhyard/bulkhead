@@ -95,6 +95,9 @@ func approval(text string) (host string, action engine.Action, err error) {
 		}
 		return text, action, nil
 	}
+	if method == "" {
+		return "", action, fmt.Errorf("%w: %q names no method, such as POST", ErrRefused, text)
+	}
 	host, path, _ := strings.Cut(where, "/")
 	return host, engine.Action{Method: method, Path: "/" + path}, nil
 }

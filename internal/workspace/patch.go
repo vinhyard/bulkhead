@@ -38,7 +38,7 @@ func takeOut(ctx context.Context, e engine.Engine, guest, folder, commit string)
 			return nil, err
 		}
 		if status != 0 {
-			return nil, fmt.Errorf("the guest could not make a patch: git ended with status %d: %s", status, Printable(said.Bytes()))
+			return nil, refuse("the guest's own Git made none and ended with status %d: %s", status, Printable(said.Bytes()))
 		}
 	}
 	var patch bytes.Buffer

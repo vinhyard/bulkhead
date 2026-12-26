@@ -48,6 +48,10 @@ var (
 // Engine runs guests, at most one at a time. Its methods are safe for
 // concurrent use.
 //
+// A command that runs in a guest holds up nothing else there: another Exec, a
+// CopyOut and a SetNetwork end beside it. A guest at work hands in its patch and
+// gets a website that way, while the command it called from waits for the answer.
+//
 // An engine opened again on the same Options still knows its guests, their files
 // and their network limits. After Close they are all stopped. After a daemon
 // that was killed, a guest may still be running, and the engine says so: it

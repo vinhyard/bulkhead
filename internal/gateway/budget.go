@@ -37,8 +37,8 @@ type run struct {
 	spent    ledger.MicroUSD
 	held     ledger.MicroUSD
 	steps    int
-	stopped  error     // why it takes no more requests
-	ended    time.Time // when it stopped; its time stands still from then on
+	stopped  error         // why it takes no more requests
+	took     time.Duration // the time it had used when it stopped, which counts
 	refusals int
 	open     int // requests being read, waiting or at the model
 
@@ -56,18 +56,19 @@ type run struct {
 }
 
 func (r *run) time(now time.Time) time.Duration {
-	return r.before + r.until(now).Sub(r.started)
+	if r.stopped != nil {
+		return r.took
+	}
+	return r.worked(now)
 }
 
-// until is now, or when the run's clock stopped before that.
-func (r *run) until(now time.Time) time.Time {
-	if r.stopped != nil {
-		now = r.ended
-	}
-	if !r.paused.IsZero() && r.paused.Before(now) {
+// worked is the run's time as its guest sees it, which may go on after the run was
+// stopped.
+func (r *run) worked(now time.Time) time.Duration {
+	if !r.paused.IsZero() {
 		now = r.paused
 	}
-	return now
+	return r.before + now.Sub(r.started)
 }
 
 func (b *budget) pause(r *run) {
@@ -79,9 +80,8 @@ func (b *budget) pause(r *run) {
 func (b *budget) resume(r *run) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	stood := r.until(b.now())
+	r.started = r.started.Add(b.now().Sub(r.paused))
 	r.paused = time.Time{}
-	r.started = r.started.Add(r.until(b.now()).Sub(stood))
 }
 
 // trouble is why a request was not sent although nothing is wrong with it. The
@@ -280,7 +280,7 @@ func (b *budget) wake() {
 
 // stop ends a run at a limit. b.mu must be held.
 func (b *budget) stop(r *run, limit ledger.Stop, format string, args ...any) error {
-	r.stopped, r.ended = limitError{limit, fmt.Sprintf(format, args...)}, b.now()
+	r.took, r.stopped = r.worked(b.now()), limitError{limit, fmt.Sprintf(format, args...)}
 	r.stop()
 	b.wake()
 	return r.stopped
@@ -292,7 +292,7 @@ func (b *budget) end(r *run, why error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if r.stopped == nil {
-		r.stopped, r.ended = why, b.now()
+		r.took, r.stopped = r.worked(b.now()), why
 		r.stop()
 	}
 	b.wake()

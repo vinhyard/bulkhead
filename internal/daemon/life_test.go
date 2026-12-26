@@ -99,19 +99,24 @@ func TestAStoppedRunGoesOnInItsGuest(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		limit []string
-		// waits is true if the job is stopped from the outside, not by a refusal.
-		waits  bool
-		says   string
-		raise  []string
-		refuse string // what resume says without raise; empty if none is needed
+		// refused is true if the guest takes a step over the limit, and waits if its
+		// job then ends only when it is stopped from the outside.
+		refused, waits bool
+		says           string
+		raise          []string
+		refuse         string // what resume says without raise; empty if none is needed
 	}{
-		{"steps", []string{"-steps", "1"}, false, "this run reached its limit of 1 steps", []string{"-steps", "2"}, "raise the limit with -steps"},
+		{"steps", []string{"-steps", "1"}, true, false, "this run reached its limit of 1 steps", []string{"-steps", "2"}, "raise the limit with -steps"},
+		// A guest that takes no notice of the refusal may still work only as long as
+		// the run may.
+		{"steps, by a guest that goes on", []string{"-steps", "1", "-minutes", "0.05"}, true, true, "this run reached its limit of 1 steps",
+			[]string{"-steps", "2", "-minutes", "5"}, "raise the limit with -steps"},
 		// The longest reply to the first step costs $0.02. The second step asks for
 		// more, and the gateway cuts no reply below 4,096 tokens, or $0.08.
-		{"dollars", []string{"-dollars", "0.05"}, false, "this run reached its limit of $0.05", []string{"-dollars", "2"}, "raise the limit with -dollars"},
-		{"minutes", []string{"-minutes", "0.02"}, true, "this run reached its limit of 1.2s", []string{"-minutes", "5"}, "raise the limit with -minutes"},
-		{"kill", nil, true, "its owner stopped this run", nil, ""},
-		{"an interrupt", nil, true, "its owner stopped this run", nil, ""},
+		{"dollars", []string{"-dollars", "0.05"}, true, false, "this run reached its limit of $0.05", []string{"-dollars", "2"}, "raise the limit with -dollars"},
+		{"minutes", []string{"-minutes", "0.02"}, false, true, "this run reached its limit of 1.2s", []string{"-minutes", "5"}, "raise the limit with -minutes"},
+		{"kill", nil, false, true, "its owner stopped this run", nil, ""},
+		{"an interrupt", nil, false, true, "its owner stopped this run", nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := newSite(t)
@@ -125,10 +130,13 @@ func TestAStoppedRunGoesOnInItsGuest(t *testing.T) {
 						t.Errorf("the first step got status %d", status)
 					}
 					close(working)
+					if c.refused {
+						if status := a.asksFor(t, 32000); status != http.StatusTooManyRequests {
+							t.Errorf("a step over the limit got status %d", status)
+						}
+					}
 					if c.waits {
 						<-ctx.Done()
-					} else if status := a.asksFor(t, 32000); status != http.StatusTooManyRequests {
-						t.Errorf("a step over the limit got status %d", status)
 					}
 					return 1
 				}

@@ -272,16 +272,19 @@ func (g *Gateway) End(id string) (limit ledger.Stop, why string) {
 	return reached.limit, reached.text
 }
 
-// Used is what a run has used up to now.
-func (g *Gateway) Used(id string) ledger.Spent {
+// Worked is how long a run's guest has been at work, without the time it waited for
+// the owner. It goes on after a limit stopped the run, because a guest that ignores
+// the refusal does too.
+func (g *Gateway) Worked(id string) time.Duration {
 	g.mu.Lock()
 	r := g.runs[id]
 	g.mu.Unlock()
 	if r == nil {
-		return ledger.Spent{}
+		return 0
 	}
-	spent, _ := g.budget.spentBy(r)
-	return spent
+	g.budget.mu.Lock()
+	defer g.budget.mu.Unlock()
+	return r.worked(g.budget.now())
 }
 
 // Pause has a run's clock stand still, because its guest waits for the owner, until
