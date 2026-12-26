@@ -59,7 +59,8 @@ func (s shell) open(ctx context.Context, guest string, endpoints ...endpoint) er
 	return nil
 }
 
-// spoil breaks an engine in the named way; see guest.py for what each is for.
+// spoil breaks an engine in the named way; see guest.py and life.py for what
+// each is for.
 func spoil(e engine.Engine, dir, how string) (engine.Engine, error) {
 	switch how {
 	case "nothing":
@@ -72,6 +73,8 @@ func spoil(e engine.Engine, dir, how string) (engine.Engine, error) {
 		return e, lie(dir, "gateway info", "openshell-driver-vm", "openshell-driver-docker")
 	case "audit":
 		return e, lie(dir, "policy get", `"enforce"`, `"audit"`)
+	case "unsaved":
+		return e, unsaved(dir)
 	}
 	return nil, errors.New("no way to break an engine is called " + how)
 }
@@ -108,11 +111,27 @@ func (l leaky) Exec(ctx context.Context, guest string, c engine.Command) (int, e
 
 // lie changes one word in what the openshell program answers to one question.
 func lie(dir, question, word, other string) error {
+	return instead(dir, question, fmt.Sprintf(`"$real" "$@" | sed 's/%s/%s/g'; exit`, word, other))
+}
+
+// unsaved has OpenShell stop a guest without saving its files: the program that
+// would tell the guest to does nothing and dies during the stop, and OpenShell
+// ends the VM all the same. If it were gone before, OpenShell would refuse to stop.
+// The stop fails when there is no such program: then nothing would be forced.
+func unsaved(dir string) error {
+	signal := func(name string) string {
+		return fmt.Sprintf("/usr/bin/pkill -%s -f '%s/os/.*/openshell-supervisor'", name, dir)
+	}
+	return instead(dir, "sandbox stop", signal("STOP")+" || exit 1\n{ sleep 1; "+signal("KILL")+"; } >/dev/null 2>&1 &")
+}
+
+// instead has the openshell program run a line of shell first when it is called
+// with these two words.
+func instead(dir, words, line string) error {
 	program := filepath.Join(dir, "bin", "openshell")
 	if err := os.Rename(program, program+"-real"); err != nil {
 		return err
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1 $2\" = '%s' ]; then '%[2]s-real' \"$@\" | sed 's/%s/%s/g'; else exec '%[2]s-real' \"$@\"; fi\n",
-		question, program, word, other)
+	script := fmt.Sprintf("#!/bin/sh\nreal='%s-real'\nif [ \"$1 $2\" = '%s' ]; then\n%s\nfi\nexec \"$real\" \"$@\"\n", program, words, line)
 	return os.WriteFile(program, []byte(script), 0o700)
 }

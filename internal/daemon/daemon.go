@@ -46,9 +46,11 @@ type Options struct {
 
 	// Upstream is the model's address.
 	Upstream string
-	// Image and Forwarding are as in run.Runner.
+	// Image, Forwarding, Keep and Taking are as in run.Runner.
 	Image      func(context.Context) (string, error)
 	Forwarding func() (bool, error)
+	Keep       time.Duration
+	Taking     time.Duration
 }
 
 // GatewayLog is where a daemon with this state folder keeps the gateway's log.
@@ -58,7 +60,8 @@ func socket(state string) string { return filepath.Join(state, "daemon.sock") }
 
 // Run opens the engine, the run records and the gateway, ends what a killed
 // daemon left, and serves until ctx ends. Then it ends the run that is going on,
-// deletes its guest and closes everything. It returns nil for that ordinary end.
+// deletes its guest and closes everything. The guests of stopped runs stay, shut
+// down, for the next daemon. It returns nil for that ordinary end.
 func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err error) {
 	state := o.State
 	if err := os.MkdirAll(state, 0o700); err != nil {
@@ -102,7 +105,13 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 	}()
 
 	runner := &run.Runner{Engine: guests, Name: o.Engine, Records: records, Gateway: model,
-		Port: port.Addr().(*net.TCPAddr).Port, PlanToken: o.PlanToken, State: state, Image: o.Image, Forwarding: o.Forwarding}
+		Port: port.Addr().(*net.TCPAddr).Port, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Taking: o.Taking, Image: o.Image, Forwarding: o.Forwarding}
+	if runner.Keep == 0 {
+		runner.Keep = run.Kept
+	}
+	if runner.Taking == 0 {
+		runner.Taking = run.Taking
+	}
 	if runner.Image == nil {
 		runner.Image = func(ctx context.Context) (string, error) {
 			return image.Build(ctx, filepath.Join(state, "cache"), nil)
@@ -114,9 +123,33 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 	if err := runner.Recover(ctx); err != nil {
 		return fmt.Errorf("end the runs of an earlier daemon: %w", err)
 	}
+	tidied := make(chan struct{})
+	go func() {
+		defer close(tidied)
+		tidy(serving, runner, out)
+	}()
+	defer func() {
+		stopServing()
+		<-tidied
+	}()
 	return serve(ctx, state, runner, served, func() {
 		fmt.Fprintf(out, "bulkhead daemon ready, engine %s, gateway on %s\n", o.Engine, port.Addr())
 	})
+}
+
+// tidy deletes the guests whose time is over, until ctx ends. It looks at the
+// clock again and again, because a timer stands still while the Mac sleeps.
+func tidy(ctx context.Context, runner *run.Runner, out io.Writer) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(min(time.Minute, runner.Keep)):
+		}
+		if err := runner.Tidy(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(out, "a stopped run could not be ended: %v\n", err)
+		}
+	}
 }
 
 // lock makes this the only daemon of a state folder until the file is closed,
@@ -149,7 +182,25 @@ func serve(ctx context.Context, state string, runner *run.Runner, gatewayEnded c
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /run", func(w http.ResponseWriter, q *http.Request) { start(w, q, runner) })
+	mux.HandleFunc("POST /run", func(w http.ResponseWriter, q *http.Request) {
+		answer(w, q, func(asked run.Request, say func(string)) (ledger.Run, error) {
+			return runner.Run(ctx, q.Context(), asked, say)
+		})
+	})
+	mux.HandleFunc("POST /resume", func(w http.ResponseWriter, q *http.Request) {
+		answer(w, q, func(asked run.Resume, say func(string)) (ledger.Run, error) {
+			return runner.Resume(ctx, q.Context(), asked, say)
+		})
+	})
+	mux.HandleFunc("POST /kill", func(w http.ResponseWriter, q *http.Request) {
+		answer(w, q, func(id string, _ func(string)) (ledger.Run, error) {
+			// Once asked, it is done, whether or not anybody waits for it.
+			return runner.Kill(context.WithoutCancel(ctx), id)
+		})
+	})
+	mux.HandleFunc("GET /day", func(w http.ResponseWriter, _ *http.Request) {
+		json.NewEncoder(w).Encode(runner.Gateway.Today())
+	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	ended := make(chan error, 1)
@@ -168,17 +219,17 @@ func serve(ctx context.Context, state string, runner *run.Runner, gatewayEnded c
 	return errors.Join(err, server.Shutdown(last))
 }
 
-// event is one line of the daemon's answer to a run request. The last one holds
-// the run's record, an error or both.
+// event is one line of the daemon's answer to a request about a run. The last one
+// holds the run's record, an error or both.
 type event struct {
 	News  string      `json:"news,omitempty"`
 	Run   *ledger.Run `json:"run,omitempty"`
 	Error string      `json:"error,omitempty"`
 }
 
-// start does one run. When the program that asked goes away, the run ends.
-func start(w http.ResponseWriter, q *http.Request, runner *run.Runner) {
-	var asked run.Request
+// answer reads what is asked, does it, and sends events meanwhile.
+func answer[Asked any](w http.ResponseWriter, q *http.Request, do func(Asked, func(string)) (ledger.Run, error)) {
+	var asked Asked
 	if err := json.NewDecoder(http.MaxBytesReader(w, q.Body, 8<<20)).Decode(&asked); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -188,7 +239,7 @@ func start(w http.ResponseWriter, q *http.Request, runner *run.Runner) {
 			http.NewResponseController(w).Flush()
 		}
 	}
-	record, err := runner.Run(q.Context(), asked, func(news string) { send(event{News: news}) })
+	record, err := do(asked, func(news string) { send(event{News: news}) })
 	last := event{}
 	if record.ID != "" {
 		last.Run = &record
@@ -199,38 +250,76 @@ func start(w http.ResponseWriter, q *http.Request, runner *run.Runner) {
 	send(last)
 }
 
-// Start has the daemon of a state folder do one run, and waits for its end. The
-// run ends early, and its guest is deleted, when ctx ends or this program does.
-// See run.Runner.Run for the rest.
+// Start has the daemon of a state folder do one run, and waits until it is over or
+// stopped. When ctx ends or this program does, the daemon stops the run. See
+// run.Runner.Run for the rest.
 func Start(ctx context.Context, state string, asked run.Request, say func(string)) (ledger.Run, error) {
+	return ask(ctx, state, "/run", asked, say)
+}
+
+// Resume has a stopped run go on, and is otherwise like Start.
+func Resume(ctx context.Context, state string, asked run.Resume, say func(string)) (ledger.Run, error) {
+	return ask(ctx, state, "/resume", asked, say)
+}
+
+// Kill stops a run, or ends one that is stopped. See run.Runner.Kill.
+func Kill(ctx context.Context, state, id string) (ledger.Run, error) {
+	return ask(ctx, state, "/kill", id, func(string) {})
+}
+
+// Today is what all runs of a state folder have used of the day's limit.
+func Today(ctx context.Context, state string) (gateway.Day, error) {
+	r, err := call(ctx, state, http.MethodGet, "/day", nil)
+	if err != nil {
+		return gateway.Day{}, err
+	}
+	defer r.Body.Close()
+	var day gateway.Day
+	return day, json.NewDecoder(r.Body).Decode(&day)
+}
+
+// ErrNoDaemon means that no daemon runs with the state folder.
+var ErrNoDaemon = errors.New("no daemon runs")
+
+// call sends one request to the daemon.
+func call(ctx context.Context, state, method, path string, body io.Reader) (*http.Response, error) {
+	q, err := http.NewRequestWithContext(ctx, method, "http://daemon"+path, body)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "unix", socket(state))
+	}}}
+	r, err := client.Do(q)
+	if dial := new(net.OpError); errors.As(err, &dial) && dial.Op == "dial" {
+		return nil, fmt.Errorf("%w with the state folder %s; start one with bulkhead daemon", ErrNoDaemon, state)
+	} else if err != nil {
+		return nil, err
+	}
+	if r.StatusCode != http.StatusOK {
+		defer r.Body.Close()
+		said, _ := io.ReadAll(io.LimitReader(r.Body, 1000))
+		return nil, fmt.Errorf("the daemon answered %s: %s", r.Status, bytes.TrimSpace(said))
+	}
+	return r, nil
+}
+
+// ask sends the daemon a request that events answer.
+func ask(ctx context.Context, state, path string, asked any, say func(string)) (ledger.Run, error) {
 	body, err := json.Marshal(asked)
 	if err != nil {
 		return ledger.Run{}, err
 	}
-	q, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/run", bytes.NewReader(body))
+	r, err := call(ctx, state, http.MethodPost, path, bytes.NewReader(body))
 	if err != nil {
 		return ledger.Run{}, err
 	}
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return new(net.Dialer).DialContext(ctx, "unix", socket(state))
-	}}}
-	defer client.CloseIdleConnections()
-	r, err := client.Do(q)
-	if dial := new(net.OpError); errors.As(err, &dial) && dial.Op == "dial" {
-		return ledger.Run{}, fmt.Errorf("no daemon runs with the state folder %s; start one with bulkhead daemon", state)
-	} else if err != nil {
-		return ledger.Run{}, err
-	}
 	defer r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		said, _ := io.ReadAll(io.LimitReader(r.Body, 1000))
-		return ledger.Run{}, fmt.Errorf("the daemon answered %s: %s", r.Status, bytes.TrimSpace(said))
-	}
 	for in := json.NewDecoder(bufio.NewReader(r.Body)); ; {
 		var e event
 		if err := in.Decode(&e); err != nil {
 			if ctx.Err() != nil {
-				return ledger.Run{}, errors.New("interrupted; the daemon is deleting the guest")
+				return ledger.Run{}, errors.New("interrupted; the daemon stops the run, and bulkhead ps shows when it has")
 			}
 			return ledger.Run{}, fmt.Errorf("the daemon ended during the run: %w", err)
 		}

@@ -1,5 +1,6 @@
-"""Runs in a new guest, before anything of the owner is in it: ask for what must
-answer, and try what must not. Prints one JSON object.
+"""Runs in a guest whenever a run starts or goes on: ask for what must answer, and
+try what must not. Prints one JSON object. In a guest that goes on after a stop,
+what ran before may have changed what this prints.
 Usage: wall.py MAC GATEWAY-PORT CLOSED-PORT"""
 import concurrent.futures
 import json

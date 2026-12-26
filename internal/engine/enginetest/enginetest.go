@@ -176,6 +176,9 @@ func (c *checker) stopAndStart() {
 	_, err = c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
 	c.want("run a command in a stopped guest", err, engine.ErrNotRunning)
 
+	// Not the limits that network sets later, so that each of the two is a change.
+	files := engine.Network{Allow: []engine.Endpoint{{Host: "files.example.com", Port: 443, Access: engine.Full}}}
+	c.want("change a stopped guest's limits", c.engine.SetNetwork(c.ctx, c.spec.Name, files), nil)
 	c.want("create a second guest beside a stopped one", c.engine.Create(c.ctx, c.other), nil)
 	c.want("start a guest beside a running one", c.engine.Start(c.ctx, c.spec.Name), engine.ErrBusy)
 	c.want("delete a running guest", c.engine.Delete(c.ctx, c.other.Name), nil)

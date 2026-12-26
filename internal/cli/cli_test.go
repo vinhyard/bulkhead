@@ -114,6 +114,14 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 		{[]string{"review", "-state", empty}, "", 2, "review needs one run"},
 		{[]string{"run", "-state", empty, ".", "Fix it"}, "", 1, "no daemon runs with the state folder " + empty},
 		{[]string{"land", "-state", empty, "r1"}, "", 1, "no runs in " + empty},
+		{[]string{"ps", "-state", empty}, "", 1, "no runs in " + empty},
+		{[]string{"log", "-state", empty, "r1"}, "", 1, "no runs in " + empty},
+		{[]string{"top", "-state", empty}, "", 1, "no daemon runs with the state folder " + empty},
+		{[]string{"kill", "-state", empty, "r1"}, "", 1, "no daemon runs with the state folder " + empty},
+		{[]string{"resume", "-state", empty, "r1"}, "", 1, "no daemon runs with the state folder " + empty},
+		{[]string{"resume"}, "", 2, "resume needs one run"},
+		{[]string{"proof", "-state", empty, "r1", "ci", "maybe"}, "", 2, "passed or failed"},
+		{[]string{"run", "-state", empty, "-proof", "windows", ".", "Fix it"}, "", 2, `no proof "windows"`},
 	} {
 		var said bytes.Buffer
 		if code := Run(t.Context(), c.args, engines, "", strings.NewReader(c.stdin), io.Discard, &said); code != c.code || !strings.Contains(said.String(), c.says) {

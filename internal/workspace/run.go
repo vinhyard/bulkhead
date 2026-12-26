@@ -32,6 +32,12 @@ func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run,
 	if err != nil {
 		return err
 	}
+	file := patchFile(state, run.ID)
+	// A run that went on after a stop left one. If the new patch is refused, the
+	// old one must not pass for it.
+	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	patch, err := takeOut(ctx, e, run.Guest, folder, run.Commit)
 	if err != nil {
 		return err
@@ -47,7 +53,6 @@ func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run,
 	if carries {
 		return refuse("it carries a token of the guest")
 	}
-	file := patchFile(state, run.ID)
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return err
 	}
@@ -88,7 +93,10 @@ func Review(ctx context.Context, records *ledger.Ledger, state, id string, w io.
 	if err != nil {
 		return err
 	}
-	if run.Problem != "" {
+	switch {
+	case run.State == ledger.Stopped:
+		fmt.Fprintf(w, "This run is stopped, and this is what it did so far: %s\n\n", Printable([]byte(run.Problem)))
+	case run.Problem != "":
 		fmt.Fprintf(w, "This run did not end well: %s\n\n", Printable([]byte(run.Problem)))
 	}
 	return errors.Join(c.show(ctx, w), c.close())
@@ -104,21 +112,38 @@ func Land(ctx context.Context, records *ledger.Ledger, state, id string) (branch
 	if err := run.MayLand(); err != nil {
 		return "", err
 	}
-	c, err := checkRun(ctx, state, run)
-	if err != nil {
-		return "", err
-	}
-	defer func() { err = errors.Join(err, c.close()) }()
 	branch = "bulkhead/" + run.ID
-	message := fmt.Sprintf("%s\n\nMade by Bulkhead run %s.\n", run.Goal, run.ID)
 	// Before the record, and not during its update, which would keep the daemon
 	// from its records. If only the record fails, landing again makes the same
 	// commit and finds the branch there.
-	if err := c.land(ctx, branch, message, run.Ended); err != nil {
+	if _, err := commit(ctx, state, run, branch); err != nil {
 		return "", err
 	}
 	return branch, records.Update(ctx, id, func(r *ledger.Run) error {
 		r.State = ledger.Landed
 		return nil
 	})
+}
+
+// Propose puts a run's patch on a branch of its own, for the checks it needs
+// before it may land. It is the very commit that Land would make. Doing it again
+// returns the same. Only the owner's own command may call it.
+func Propose(ctx context.Context, state string, run ledger.Run) (branch, id string, err error) {
+	if run.State != ledger.Done && run.State != ledger.Landed {
+		return "", "", fmt.Errorf("run %s is %s, so its patch can still change", run.ID, run.State)
+	}
+	branch = "bulkhead-proof/" + run.ID
+	id, err = commit(ctx, state, run, branch)
+	return branch, id, err
+}
+
+// commit checks a run's patch and puts it on a branch.
+func commit(ctx context.Context, state string, run ledger.Run, branch string) (id string, err error) {
+	c, err := checkRun(ctx, state, run)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, c.close()) }()
+	message := fmt.Sprintf("%s\n\nMade by Bulkhead run %s.\n", run.Goal, run.ID)
+	return c.land(ctx, branch, message, run.Ended)
 }

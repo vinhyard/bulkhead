@@ -16,6 +16,10 @@ type Run struct {
 	// Commit is the project commit the guest started from.
 	Commit string `json:"commit"`
 	Goal   string `json:"goal"`
+	// Details is what Claude Code gets to read after the goal, such as the output
+	// of a failed check.
+	Details string `json:"details,omitempty"`
+	Model   string `json:"model,omitempty"`
 	// Profile names the network profile.
 	Profile string `json:"profile"`
 	// Engine and Guest find the guest again after the daemon restarts.
@@ -26,6 +30,11 @@ type Run struct {
 	Created time.Time `json:"created"`
 	// Ended is zero until the run is interrupted or done.
 	Ended time.Time `json:"ended,omitzero"`
+	// Stop says what stopped the run last, and is empty if nothing did.
+	Stop Stop `json:"stop,omitempty"`
+	// Kept is until when a Stopped run's guest stays, shut down, so that the run
+	// can go on in it. It is zero while the guest is not safely shut down yet.
+	Kept time.Time `json:"kept,omitzero"`
 
 	Limits Limits `json:"limits"`
 	Spent  Spent  `json:"spent"`
@@ -33,8 +42,15 @@ type Run struct {
 	Result string `json:"result,omitempty"`
 	// Problem says why the run did not end as it should, and is empty if it did.
 	Problem string `json:"problem,omitempty"`
-	// Proof is what the patch still needs before it may land.
+	// Require is the proof the owner asked for when the run began. A guest can add
+	// to it and take nothing away.
+	Require []ProofKind `json:"require,omitempty"`
+	// Proof is what the patch needs before it may land.
 	Proof []Proof `json:"proof,omitempty"`
+	// Fixes is the run whose failed CI this run works on, and FixedBy the other
+	// way round.
+	Fixes   string `json:"fixes,omitempty"`
+	FixedBy string `json:"fixed_by,omitempty"`
 }
 
 // State is where a run is in its life.
@@ -45,9 +61,9 @@ const (
 	Running State = "running"
 	// Waiting means the guest waits for the owner's answer.
 	Waiting State = "waiting"
-	// Stopped means the run reached a limit, so the gateway takes none of its
-	// requests. It turns into Done once its patch is out and its guest is deleted,
-	// or into Interrupted if the daemon ends before that.
+	// Stopped means the run reached a limit or its owner stopped it, so the
+	// gateway takes none of its requests. It can go on until Kept, and is Done
+	// after that. If the daemon dies before Kept is set, it is Interrupted.
 	Stopped State = "stopped"
 	// Interrupted means the daemon or the guest crashed. The run cannot go on.
 	Interrupted State = "interrupted"
@@ -65,6 +81,18 @@ var next = map[State][]State{
 	Stopped: {Running, Interrupted, Done},
 	Done:    {Landed},
 }
+
+// Stop is what stopped a run.
+type Stop string
+
+const (
+	ByOwner    Stop = "owner"
+	AtCost     Stop = "dollars"
+	AtSteps    Stop = "steps"
+	AtTime     Stop = "minutes"
+	AtDay      Stop = "day" // the limit of all runs together
+	AtRefusals Stop = "refusals"
+)
 
 // MicroUSD is money in millionths of a US dollar, so that adding up many small
 // requests never rounds.
@@ -90,6 +118,8 @@ type Spent struct {
 type Proof struct {
 	Kind   ProofKind `json:"kind"`
 	Passed bool      `json:"passed"`
+	// Failed is true once the check ran and did not pass.
+	Failed bool `json:"failed,omitempty"`
 }
 
 // ProofKind is where a proof has to be made.
@@ -103,6 +133,9 @@ const (
 	// Mac is a build or a check on a real Mac.
 	Mac ProofKind = "mac"
 )
+
+// ProofKinds is every kind of proof.
+var ProofKinds = []ProofKind{CI, Studio, Mac}
 
 // ErrRefused means a change would break a rule of the run's life.
 var ErrRefused = errors.New("refused")
@@ -132,7 +165,12 @@ func (r Run) MayLand() error {
 		return fmt.Errorf("%w: run %s is %s, and only a run that is %s can land", ErrRefused, r.ID, r.State, Done)
 	}
 	for _, p := range r.Proof {
-		if !p.Passed {
+		switch {
+		case p.Failed && r.FixedBy != "":
+			return fmt.Errorf("%w: the %s proof of run %s failed, and run %s works on that", ErrRefused, p.Kind, r.ID, r.FixedBy)
+		case p.Failed:
+			return fmt.Errorf("%w: the %s proof of run %s failed", ErrRefused, p.Kind, r.ID)
+		case !p.Passed:
 			return fmt.Errorf("%w: run %s still needs its %s proof", ErrRefused, r.ID, p.Kind)
 		}
 	}
