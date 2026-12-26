@@ -40,6 +40,8 @@ type agent struct {
 	stdin string
 	// login, token and goal are the parts of stdin.
 	login, token, goal string
+	// session is the conversation Claude Code is told to use.
+	session string
 	// folder is the project's, as seen from outside the guest.
 	folder string
 	port   int
@@ -62,8 +64,12 @@ func (a agent) ends(result string) int {
 }
 
 // asks sends the model one request, and returns the gateway's status.
-func (a agent) asks(t *testing.T) int {
-	body := `{"model": "claude-opus-5-6", "max_tokens": 1000, "stream": true, "messages": [{"role": "user", "content": "hello"}]}`
+func (a agent) asks(t *testing.T) int { return a.asksFor(t, 1000) }
+
+// asksFor is asks with a reply of up to so many tokens, which the request must be
+// able to pay for.
+func (a agent) asksFor(t *testing.T, tokens int) int {
+	body := fmt.Sprintf(`{"model": "claude-opus-5-6", "max_tokens": %d, "stream": true, "messages": [{"role": "user", "content": "hello"}]}`, tokens)
 	q, err := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/v1/messages?beta=true", a.port), strings.NewReader(body))
 	if err != nil {
 		t.Error(err)
@@ -105,7 +111,13 @@ type site struct {
 	forwards      atomic.Bool
 	// stuck has the engine fail to delete a guest.
 	stuck atomic.Bool
-	stop  func() // ends the daemon and waits for it
+	// keep is how long a stopped run's guest stays; zero means as always.
+	keep time.Duration
+	// input is what the next command reads from standard input.
+	input string
+	// resumed is true once a run was told to go on: its guest is not new.
+	resumed atomic.Bool
+	stop    func() // ends the daemon and waits for it
 }
 
 func newSite(t *testing.T) *site {
@@ -133,7 +145,7 @@ func (s *site) programs() map[string]standin.Program {
 		// The wall check. Its last arguments are the Mac's name, the gateway's port
 		// and a port no guest may reach.
 		"python3": func(_ context.Context, g *standin.Guest, c engine.Command) int {
-			if _, err := g.Files.Stat("sandbox"); err == nil {
+			if _, err := g.Files.Stat("sandbox"); err == nil && !s.resumed.Load() {
 				s.t.Error("something was in the guest before its wall was checked")
 			}
 			var host string
@@ -158,11 +170,11 @@ func (s *site) programs() map[string]standin.Program {
 		"/bin/sh": func(ctx context.Context, g *standin.Guest, c engine.Command) int {
 			stdin, err := io.ReadAll(c.Stdin)
 			parts := strings.SplitN(string(stdin), "\n", 3)
-			if err != nil || len(c.Args) != 9 || len(parts) != 3 {
+			if err != nil || len(c.Args) != 10 || len(parts) != 3 {
 				s.t.Errorf("unexpected command %q, input error %v", c.Args, err)
 				return 1
 			}
-			a := agent{args: c.Args, stdin: string(stdin), login: parts[0], token: parts[1], goal: parts[2],
+			a := agent{args: c.Args, stdin: string(stdin), login: parts[0], token: parts[1], goal: parts[2], session: c.Args[9],
 				folder: filepath.Join(g.Files.Name(), c.Args[4]), out: c.Stdout, errors: c.Stderr}
 			fmt.Sscanf(c.Args[6], "http://"+standin.HostName+":%d", &a.port)
 			return s.work(ctx, a)
@@ -200,7 +212,7 @@ func (g guests) Delete(ctx context.Context, name string) error {
 func (s *site) start() {
 	s.t.Helper()
 	model := &modeltest.Model{Header: "Authorization", Value: "Bearer " + planToken}
-	o := daemon.Options{Engine: "stand-in", State: s.state, PlanToken: planToken, Day: gateway.DefaultDay,
+	o := daemon.Options{Engine: "stand-in", State: s.state, PlanToken: planToken, Day: gateway.DefaultDay, Keep: s.keep,
 		Image: func(context.Context) (string, error) { return "none", nil },
 		Forwarding: func() (bool, error) {
 			if !s.withInterface {
@@ -248,7 +260,10 @@ func (s *site) start() {
 // bulkhead runs the command line, and returns its status and all it printed.
 func (s *site) bulkhead(ctx context.Context, command string, args ...string) (int, string) {
 	var said bytes.Buffer
-	status := cli.Run(ctx, append([]string{command, "-state", s.state}, args...), nil, "", nil, &said, &said)
+	if command == "resume" {
+		s.resumed.Store(true)
+	}
+	status := cli.Run(ctx, append([]string{command, "-state", s.state}, args...), nil, "", strings.NewReader(s.input), &said, &said)
 	return status, said.String()
 }
 
@@ -300,7 +315,7 @@ func TestARunBringsBackAPatch(t *testing.T) {
 				if status := a.asks(t); status != http.StatusOK {
 					t.Errorf("the gateway answered a request with status %d", status)
 				}
-				return a.ends("The answer is \x1b[2J42.")
+				return a.ends("The answer is \x1b[2J42.\nProof needed: none")
 			}
 			s.start()
 			status, said := s.bulkhead(t.Context(), "run", s.project, "Write the answer.\nThen stop.")
@@ -375,8 +390,9 @@ func TestNoTokenComesOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for where, text := range map[string]string{"the screen": said, "the record": string(kept)} {
-		if !strings.Contains(text, "It is [removed] and [removed]") || strings.Contains(text, planToken) || strings.Contains(text, token) {
+	_, logged := s.bulkhead(t.Context(), "log", record.ID)
+	for where, text := range map[string]string{"the screen": said, "the record": string(kept), "the log": logged} {
+		if !strings.Contains(text, "[removed] and [removed]") || strings.Contains(text, planToken) || strings.Contains(text, token) {
 			t.Errorf("%s holds a token, or not the rest: %s", where, text)
 		}
 	}
@@ -423,83 +439,33 @@ func TestNoHalfATokenComesOut(t *testing.T) {
 	}
 }
 
-// Goal: a run always ends and its guest goes. What it did until then is kept for
-// the owner, with a word on why it stopped.
-func TestARunStoppedAtALimitKeepsItsPatch(t *testing.T) {
-	for _, c := range []struct {
-		name, flag, value, says string
-		wait                    bool
-	}{
-		{"time", "-minutes", "0.005", "it was stopped at its 300ms", true},
-		{"dollars", "-dollars", "0.000001", "it was stopped at a limit", false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			s := newSite(t)
-			s.work = func(ctx context.Context, a agent) int {
-				workspacetest.Write(t, a.folder, "half.txt", "half\n", 0o644)
-				if c.wait {
-					<-ctx.Done()
-				} else if status := a.asks(t); status == http.StatusOK {
-					t.Error("the gateway let a request through that costs more than the run may")
-				}
-				return 1
-			}
-			s.start()
-			status, said := s.bulkhead(t.Context(), "run", c.flag, c.value, s.project, "Fix it")
-			if status != 1 || !strings.Contains(said, c.says) {
-				t.Errorf("status %d, printed %q; want status 1 and %q", status, said, c.says)
-			}
-			record := s.over(ledger.Done)
-			if status, said := s.bulkhead(t.Context(), "review", record.ID); status != 0 ||
-				!strings.HasPrefix(said, "This run did not end well: "+c.says) || !strings.Contains(said, "+half") {
-				t.Errorf("review: status %d, printed %q", status, said)
-			}
-		})
+// Goal: "A crash of the daemon or the guest ends the run" and "its guest is
+// deleted". Here the daemon ends while Claude Code works.
+func TestARunEndsWithItsDaemon(t *testing.T) {
+	s := newSite(t)
+	working := make(chan struct{})
+	s.work = func(ctx context.Context, _ agent) int {
+		close(working)
+		<-ctx.Done()
+		return 1
 	}
-}
-
-// Goal: the guest is deleted "also after a crash". Here either half of Bulkhead
-// goes away while Claude Code works.
-func TestAnInterruptedRunLeavesNoGuest(t *testing.T) {
-	for _, who := range []string{"the command line", "the daemon"} {
-		t.Run(who, func(t *testing.T) {
-			s := newSite(t)
-			ctx, interrupt := context.WithCancel(t.Context())
-			defer interrupt()
-			working := make(chan struct{})
-			s.work = func(ctx context.Context, _ agent) int {
-				close(working)
-				<-ctx.Done()
-				return 1
-			}
-			s.start()
-			ended := make(chan string, 1)
-			go func() {
-				status, said := s.bulkhead(ctx, "run", s.project, "Fix it")
-				ended <- fmt.Sprintf("status %d: %s", status, said)
-			}()
-			<-working
-			// One guest at a time fits the Mac.
-			if status, said := s.bulkhead(t.Context(), "run", s.project, "Fix it too"); status != 1 || !strings.Contains(said, "another run is going on") {
-				t.Errorf("a second run: status %d, printed %q", status, said)
-			}
-			if who == "the command line" {
-				interrupt()
-				if said := <-ended; !strings.HasPrefix(said, "status 1: ") {
-					t.Errorf("the interrupted command ended with %s", said)
-				}
-				// The daemon ends the run by itself; this only waits for it.
-				for end := time.Now().Add(20 * time.Second); s.records()[0].State == ledger.Running && time.Now().Before(end); {
-					time.Sleep(10 * time.Millisecond)
-				}
-			} else {
-				s.stop()
-				if said := <-ended; !strings.HasPrefix(said, "status 1: ") {
-					t.Errorf("the command ended with %s", said)
-				}
-			}
-			s.over(ledger.Interrupted)
-		})
+	s.start()
+	ended := make(chan string, 1)
+	go func() {
+		status, said := s.bulkhead(t.Context(), "run", s.project, "Fix it")
+		ended <- fmt.Sprintf("status %d: %s", status, said)
+	}()
+	<-working
+	// One guest at a time fits the Mac.
+	if status, said := s.bulkhead(t.Context(), "run", s.project, "Fix it too"); status != 1 || !strings.Contains(said, "another run is going on") {
+		t.Errorf("a second run: status %d, printed %q", status, said)
+	}
+	s.stop()
+	if said := <-ended; !strings.HasPrefix(said, "status 1: ") {
+		t.Errorf("the command ended with %s", said)
+	}
+	if record := s.over(ledger.Interrupted); record.Problem != "the daemon ended during the run" {
+		t.Errorf("the run's problem is %q", record.Problem)
 	}
 }
 

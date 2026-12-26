@@ -3,14 +3,19 @@ package run
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
+	"github.com/vinhyard/bulkhead/internal/gateway"
 	"github.com/vinhyard/bulkhead/internal/ledger"
 	"github.com/vinhyard/bulkhead/internal/tools"
 	"github.com/vinhyard/bulkhead/internal/workspace"
@@ -26,53 +31,92 @@ type job struct {
 	project *workspace.Project
 	needed  []tools.Tool
 	image   string
-	model   string
-	token   string // the run's own, for the gateway
+	token   string // the run's own, for the gateway; empty until Claude Code starts
 	say     func(string)
+	// daemon ends when the daemon does, which interrupts the run.
+	daemon context.Context
+	going  *going
+	cancel context.CancelCauseFunc // ends the run's own context
+	// started is true once Claude Code may have changed something in the guest.
+	started bool
 }
 
-// do makes the guest and works in it. The caller deletes the guest.
-func (j *job) do(ctx context.Context) (ending, error) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+// do gets a running guest from ready and has Claude Code work in it. The caller
+// puts the guest away. It fails with errOwner if the owner stopped the run before
+// Claude Code started; after that, a stop is an ending.
+func (j *job) do(ctx context.Context, ready func(context.Context) error) (ending, error) {
 	if j.Engine.HasInterface() {
-		go j.watchForwarding(ctx, cancel)
+		go j.watchForwarding(ctx, j.cancel)
 	}
-	ended, err := j.steps(ctx)
-	if err != nil && ctx.Err() != nil {
+	err := ready(ctx)
+	var ended ending
+	if err == nil {
+		ended, err = j.finishGoal(ctx)
+	}
+	switch {
+	case err == nil:
+	case j.daemon.Err() != nil:
+		err = errDied
+	case ctx.Err() != nil:
 		err = context.Cause(ctx)
 	}
 	return ended, err
 }
 
-func (j *job) steps(ctx context.Context) (ending, error) {
+// prepare makes the guest, with the project and its tools in it.
+func (j *job) prepare(ctx context.Context) error {
 	guest := j.record.Guest
 	j.say("starting a guest")
 	err := j.Engine.Create(ctx, engine.Spec{Name: guest, Image: j.image, Main: []string{"sleep", "infinity"},
-		CPUs: cpus, MemoryMiB: memoryMiB, Network: engine.Network{GatewayPort: j.Port}})
+		CPUs: cpus, MemoryMiB: memoryMiB, Network: j.network()})
 	if err != nil {
-		return ending{}, err
+		return err
 	}
 	if err := checkWall(ctx, j.Engine, guest, j.Port); err != nil {
-		return ending{}, err
+		return err
 	}
 	j.say("the guest reaches the model and nothing else; copying the project in")
 	if _, err := j.project.CopyIn(ctx, j.Engine, guest, projectFolder, j.record.Commit); err != nil {
-		return ending{}, err
+		return err
 	}
-	if err := tools.Install(ctx, j.Engine, guest, j.needed, j.cache(), toolsFolder); err != nil {
-		return ending{}, err
+	return tools.Install(ctx, j.Engine, guest, j.needed, j.cache(), toolsFolder)
+}
+
+// wake starts the guest of a stopped run again.
+func (j *job) wake(ctx context.Context) error {
+	guest := j.record.Guest
+	j.say("starting the run's guest again")
+	// Before it runs: this daemon's gateway may be on another port, and the Mac on
+	// another network.
+	if err := j.Engine.SetNetwork(ctx, guest, j.network()); err != nil {
+		return err
 	}
+	if err := j.Engine.Start(ctx, guest); err != nil {
+		return err
+	}
+	// The guest may lie by now, but the Mac still sees for itself whether one of
+	// its other ports is reached.
+	return checkWall(ctx, j.Engine, guest, j.Port)
+}
+
+func (j *job) network() engine.Network { return engine.Network{GatewayPort: j.Port} }
+
+// finishGoal has Claude Code work, and brings the patch out.
+func (j *job) finishGoal(ctx context.Context) (ending, error) {
 	j.say("Claude Code is working")
 	ended, err := j.work(ctx)
 	if err != nil {
 		return ending{}, err
+	}
+	if ended.stop != "" {
+		j.say(ended.problem)
 	}
 	j.say("checking the patch")
 	if err := workspace.Collect(ctx, j.Engine, j.State, j.record, projectFolder, j.secrets()...); err != nil {
 		if ctx.Err() != nil || errors.Is(err, engine.ErrNotRunning) {
 			return ending{}, err
 		}
+		ended.proof = nil
 		ended.problem = strings.TrimPrefix(ended.problem+"; there is no patch: "+first(j.clean(err.Error()), shown), "; ")
 	}
 	return ended, nil
@@ -80,10 +124,13 @@ func (j *job) steps(ctx context.Context) (ending, error) {
 
 // secrets are what the guest holds and nobody may see.
 func (j *job) secrets() []string {
-	if j.PlanToken == "" {
-		return []string{j.token}
+	var held []string
+	for _, secret := range []string{j.token, j.PlanToken} {
+		if secret != "" {
+			held = append(held, secret)
+		}
 	}
-	return []string{j.token, j.PlanToken}
+	return held
 }
 
 // clean makes text from the guest safe to keep and to show. Cut text only
@@ -95,8 +142,14 @@ func (j *job) clean(text string) string {
 	return workspace.Printable([]byte(text))
 }
 
-// work runs Claude Code until it ends.
+// work runs Claude Code until it ends or is stopped. The guest runs afterwards.
 func (j *job) work(ctx context.Context) (ending, error) {
+	id, guest := j.record.ID, j.record.Guest
+	token, err := j.Gateway.Add(ctx, id, gateway.Allow{})
+	if err != nil {
+		return ending{}, err
+	}
+	j.token = token
 	variable, login := "CLAUDE_CODE_OAUTH_TOKEN", j.PlanToken
 	if login == "" {
 		// Claude Code wants a key, so it gets the run's token. The gateway puts
@@ -104,37 +157,85 @@ func (j *job) work(ctx context.Context) (ending, error) {
 		variable, login = "ANTHROPIC_API_KEY", j.token
 	}
 	args := []string{"/bin/sh", "-c", launch, "launch.sh", projectFolder, toolsFolder,
-		fmt.Sprintf("http://%s:%d", j.Engine.HostName(), j.Port), j.model, variable}
+		fmt.Sprintf("http://%s:%d", j.Engine.HostName(), j.Port), j.record.Model, variable, session(id)}
+	goal := j.record.Goal
+	if j.record.Details != "" {
+		goal += "\n\n" + j.record.Details
+	}
 	news := &reader{clean: j.clean, say: j.say}
 	var said tail
 	// The gateway stops a run at its minutes only when a request comes, and a
 	// command that never ends makes none.
-	working, end := context.WithTimeout(ctx, j.record.Limits.Time)
+	working, end := context.WithTimeoutCause(ctx, j.record.Limits.Time-j.record.Spent.Time,
+		cut{ledger.AtTime, fmt.Sprintf("this run reached its limit of %s", j.record.Limits.Time)})
 	defer end()
-	status, err := j.Engine.Exec(working, j.record.Guest, engine.Command{Args: args,
-		Stdin: strings.NewReader(login + "\n" + j.token + "\n" + j.record.Goal), Stdout: news, Stderr: &said})
-	ended := ending{result: first(j.clean(news.last.Result), 64<<10)}
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		ended.problem = fmt.Sprintf("it was stopped at its %s", j.record.Limits.Time)
+	working, stop := context.WithCancelCause(working)
+	defer stop(nil)
+	if !j.going.now(stop) {
+		j.Gateway.End(id)
+		return ending{}, errOwner
+	}
+	j.started = true
+	status, err := j.Engine.Exec(working, guest, engine.Command{Args: args,
+		Stdin: strings.NewReader(login + "\n" + j.token + "\n" + goal), Stdout: news, Stderr: &said})
+	j.going.now(nil)
+	limit, why := j.Gateway.End(id)
+	result := j.clean(news.last.Result)
+	ended := ending{result: first(result, 64<<10), proof: needs(j.record.Require, result)}
+	if err != nil {
+		var by cut
+		// Only a stop leaves the guest whole, and only if nothing else came first.
+		if j.daemon.Err() != nil || ctx.Err() != nil || !errors.As(context.Cause(working), &by) || !errors.Is(err, working.Err()) {
+			return ending{}, err
+		}
+		ended.stop, ended.problem = by.stop, by.why
 		// The guest was stopped with the command, and its patch is still in it.
-		return ended, j.Engine.Start(ctx, j.record.Guest)
-	}
-	if err != nil {
-		return ending{}, err
-	}
-	record, err := j.Records.Get(ctx, j.record.ID)
-	if err != nil {
-		return ending{}, err
+		if err := j.Engine.Start(ctx, guest); err != nil {
+			return ending{}, err
+		}
 	}
 	switch {
-	case record.State == ledger.Stopped:
-		ended.problem = "it was stopped at a limit"
+	case limit != "":
+		ended.stop, ended.problem = limit, why
+	case ended.stop != "":
 	case news.last.Type == "":
 		ended.problem = fmt.Sprintf("Claude Code ended with status %d and no result: %s", status, last(j.clean(string(said)), shown))
 	case status != 0 || news.last.IsError:
 		ended.problem = fmt.Sprintf("Claude Code failed with status %d", status)
 	}
 	return ended, nil
+}
+
+// session is the ID of a run's conversation with Claude Code, which takes only a
+// UUID. It follows from the run's own, so a resumed run finds its transcript.
+func session(run string) string {
+	b := sha256.Sum256([]byte("bulkhead run " + run))
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80 // the marks of a random UUID
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+var stated = regexp.MustCompile(`(?im)^[\s*_>#-]*proof needed[\s*_]*:(.*)$`)
+
+// needs is the proof a patch needs: what the owner asked for and what Claude Code
+// said last. If Claude Code did not say, the patch needs the project's own checks.
+func needs(asked []ledger.ProofKind, result string) []ledger.Proof {
+	words := []string{string(ledger.CI)}
+	if found := stated.FindAllStringSubmatch(result, -1); found != nil {
+		said := strings.FieldsFunc(strings.ToLower(found[len(found)-1][1]), func(r rune) bool { return !unicode.IsLetter(r) })
+		known := slices.ContainsFunc(said, func(word string) bool {
+			return word == "none" || slices.Contains(ledger.ProofKinds, ledger.ProofKind(word))
+		})
+		if known {
+			words = said
+		}
+	}
+	needed := []ledger.Proof{}
+	for _, kind := range ledger.ProofKinds {
+		if slices.Contains(asked, kind) || slices.Contains(words, string(kind)) {
+			needed = append(needed, ledger.Proof{Kind: kind})
+		}
+	}
+	return needed
 }
 
 // message is one line of Claude Code's output, as far as Bulkhead reads it.

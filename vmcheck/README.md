@@ -7,9 +7,10 @@ when `CI` is set. Unlike the project's tests, these may run on the owner's Mac.
 
 ```sh
 brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead
-vmcheck/run.py                # about 25 minutes, 10 of them check 5; longer the first time
+vmcheck/run.py                # about 30 minutes, 10 of them check 5; longer the first time
 vmcheck/run.py --only-gate    # check 6 alone, about a minute
 vmcheck/run.py --only-guest   # check 7 alone, about 9 minutes
+vmcheck/run.py --only-runs    # check 8 alone, about 5 minutes
 ```
 
 It needs Apple silicon, Python 3.9 or later, 2 GB of memory for the guest and
@@ -26,6 +27,7 @@ real credential: a stand-in model answers Claude Code.
 | 5 building for ten minutes | one guest builds Python over and over and swap grows less than 1 GB |
 | 6 the gateway | see below |
 | 7 whole runs | see below |
+| 8 stopping and resuming runs | see below |
 
 Check 5 also reports macOS's memory pressure. It does not judge it, because the
 pressure was high with no guest running too.
@@ -72,21 +74,37 @@ Check 7 runs the real daemon and command line with a stand-in model. It passes w
   there; on the Mac it is in no file of Bulkhead or OpenShell and on no command line;
 - a patch with the token is refused;
 - a run at its minutes ends, and what it did until then comes back;
-- no guest is left after an interrupt and after a killed daemon;
+- an interrupt stops the run and keeps its guest until the run is ended for good, and
+  no guest is left after a killed daemon;
 - a run is refused when a guest reaches another port, when OpenShell reports another
   driver or an endpoint on `audit`, and when a tool has another checksum;
 - a guest with a network interface does not start while the Mac forwards traffic, and
   ends when it starts to. The interface and the change are pretended: OpenShell gives
   guests none, and changing the setting takes an administrator.
 
-No request goes to Anthropic, so checks 6 and 7 do not show that Anthropic accepts
+Check 8 also runs the real daemon and command line with a stand-in model. It passes when
+
+- a run at its limit keeps its guest, shut down, and goes on only with a higher limit;
+- it goes on in that guest with Claude Code's conversation, also after the daemon was
+  killed in between, does no finished step again and is charged for none twice;
+- `kill` stops a run that then goes on, and a second `kill` deletes its guest;
+- a daemon killed during a run leaves a log that verifies, and the next one marks the run
+  interrupted and leaves no guest of it; a guest whose VM is killed ends its run too;
+- a kept guest goes when its time is over, with 15 seconds in the place of 24 hours;
+- `ps`, `top` and `log` show a run at work and one that is stopped;
+- a patch lands only once each proof it needs has passed, and a failed CI starts a new
+  guest from that patch with the check's output;
+- runs that never end stay within the day's limit together, also after the daemon
+  started again, and of two started at once only one gets a guest.
+
+No request goes to Anthropic, so checks 6 to 8 do not show that Anthropic accepts
 what the gateway forwards.
 
 `run.py` prints one line for each check and ends with status 0 if all passed, 1 if
 one failed and 2 if it could not start. Every single try is in
 `vmcheck-results.jsonl`.
 
-`run.py --minutes 0` skips check 5 and takes about 12 minutes.
+`run.py --minutes 0` skips check 5 and takes about 17 minutes.
 
 It keeps its state in a new folder in `/tmp`, and removes that folder, its guests
 and its processes when it ends. Downloads stay in

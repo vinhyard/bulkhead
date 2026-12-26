@@ -222,7 +222,7 @@ func (g *Gateway) Add(ctx context.Context, id string, allow Allow) (string, erro
 		g.budget.end(old, errEnded)
 		var held ledger.MicroUSD
 		if used, held = g.budget.used(old); held > 0 {
-			return "", fmt.Errorf("run %s still has a request open", id)
+			return "", fmt.Errorf("the model still answers the last request of run %s; try again in a minute", id)
 		}
 	}
 	record, err := g.config.Ledger.Get(ctx, id)
@@ -243,15 +243,50 @@ func (g *Gateway) Add(ctx context.Context, id string, allow Allow) (string, erro
 	return token, nil
 }
 
-// End makes a run's token worthless. Replies already on their way go on, and
-// are still charged.
-func (g *Gateway) End(id string) {
+// End makes a run's token worthless and saves what the run has used. If a limit
+// had stopped the run, End says which and why. Replies already on their way go
+// on, and are still charged.
+func (g *Gateway) End(id string) (limit ledger.Stop, why string) {
 	g.mu.Lock()
 	r := g.runs[id]
 	g.mu.Unlock()
-	if r != nil {
-		g.budget.end(r, errEnded)
+	if r == nil {
+		return "", ""
 	}
+	g.budget.end(r, errEnded)
+	r.saving.Lock()
+	r.ending = true
+	r.saving.Unlock()
+	g.save(r)
+	var reached limitError
+	_, stopped := g.budget.spentBy(r)
+	errors.As(stopped, &reached)
+	return reached.limit, reached.text
+}
+
+// Day is the money of all runs together on this day.
+type Day struct {
+	Spent ledger.MicroUSD `json:"spent_micro_usd"`
+	// Held is set aside for requests the model still answers.
+	Held  ledger.MicroUSD `json:"held_micro_usd"`
+	Limit ledger.MicroUSD `json:"limit_micro_usd"`
+	// Live is what each run that may send requests has used up to now. Its record
+	// only follows when a request ends.
+	Live map[string]ledger.Spent `json:"live,omitempty"`
+}
+
+// Today is what all runs have used of the day's limit.
+func (g *Gateway) Today() Day {
+	day := g.budget.today()
+	day.Live = map[string]ledger.Spent{}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for id, r := range g.runs {
+		if spent, stopped := g.budget.spentBy(r); stopped == nil {
+			day.Live[id] = spent
+		}
+	}
+	return day
 }
 
 // sender finds the run a request belongs to.
@@ -505,7 +540,7 @@ func (g *Gateway) save(r *run) {
 	var limit limitError
 	err := g.config.Ledger.Update(context.Background(), r.id, func(record *ledger.Run) error {
 		record.Spent = most(record.Spent, spent)
-		if errors.As(stopped, &limit) && (record.State == ledger.Running || record.State == ledger.Waiting) {
+		if errors.As(stopped, &limit) && !r.ending && (record.State == ledger.Running || record.State == ledger.Waiting) {
 			record.State = ledger.Stopped
 		}
 		return nil
@@ -549,9 +584,9 @@ func (g *Gateway) refuse(w http.ResponseWriter, q *http.Request, r *run, why err
 		var last bool
 		live, last = g.budget.refused(r)
 		if last {
-			g.budget.end(r, limitError(fmt.Sprintf("this run was stopped after %d refused requests", maxRefusals)))
+			g.budget.end(r, limitError{ledger.AtRefusals, fmt.Sprintf("this run was stopped after %d refused requests", maxRefusals)})
 		}
-		if limit != "" || last {
+		if limit.limit != "" || last {
 			g.announce(r)
 		}
 	}

@@ -38,8 +38,24 @@ const usage = `usage: bulkhead <command>
     -model MODEL            the model to use
     -commit HEAD            the commit of the project to start from
     -dollars 2              the most the run may spend
+    -steps 200              the most requests it may send to the model
     -minutes 60             the most minutes Claude Code may work
+    -proof ci,studio,mac    checks the patch needs, whatever Claude Code says
+  ps                        list the runs: live ones, and the newest that are over
+    -all                    list every run
+  top                       watch the live runs and the day's spending
+  log RUN                   show what a run did and what each step cost
+  kill RUN                  stop a run and keep its guest for 24 hours, or end a
+                            stopped run for good
+  resume RUN                have a stopped run go on where it was
+    -dollars, -steps, -minutes
+                            new limits, counted from the run's first start
   review RUN                show a run's patch, scripts, CI and hooks first
+  proof RUN                 show what the patch still needs, and put it on a branch
+                            where that can be checked
+  proof RUN ci|studio|mac passed|failed
+                            say what came of a check; a failed ci reads the check's
+                            output from standard input and starts a run that fixes it
   land RUN                  put a run's patch on a new branch of its project
   verify-log                check that nobody changed the gateway's log
 
@@ -68,6 +84,18 @@ func Run(ctx context.Context, args []string, engines engine.Set, madeFor string,
 		return runDaemon(ctx, rest, engines, stdin, stdout, stderr)
 	case "run":
 		return runGoal(ctx, rest, stdout, stderr)
+	case "ps":
+		return ps(ctx, rest, stdout, stderr)
+	case "top":
+		return top(ctx, rest, stdout, stderr)
+	case "log":
+		return showLog(ctx, rest, stdout, stderr)
+	case "kill":
+		return kill(ctx, rest, stdout, stderr)
+	case "resume":
+		return resume(ctx, rest, stdout, stderr)
+	case "proof":
+		return proof(ctx, rest, stdin, stdout, stderr)
 	case "verify-log":
 		return verifyLog(rest, stdout, stderr)
 	case "review", "land":
@@ -161,8 +189,8 @@ func runGoal(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := newFlags("run", &state, stderr)
 	flags.StringVar(&asked.Model, "model", gateway.DefaultModel, "the model to use")
 	flags.StringVar(&asked.Commit, "commit", "HEAD", "the commit of the project to start from")
-	dollars := flags.Float64("dollars", float64(asked.Limits.Cost)/1e6, "the most the run may spend")
-	minutes := flags.Float64("minutes", asked.Limits.Time.Minutes(), "the most minutes Claude Code may work")
+	limits := limitFlags(flags, asked.Limits)
+	proof := flags.String("proof", "", "checks the patch needs, whatever Claude Code says: ci, studio, mac")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return exitOK
 	} else if err != nil {
@@ -172,16 +200,33 @@ func runGoal(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "bulkhead: run needs a project and one goal in quotes\n\n%s", usage)
 		return exitUsage
 	}
-	asked.Limits.Cost = ledger.MicroUSD(*dollars * 1e6)
-	asked.Limits.Time = time.Duration(*minutes * float64(time.Minute))
-	asked.Goal = flags.Arg(1)
+	asked.Limits, asked.Goal = limits(), flags.Arg(1)
 	var err error
+	if asked.Require, err = proofKinds(*proof); err != nil {
+		fmt.Fprintf(stderr, "bulkhead: %v\n", err)
+		return exitUsage
+	}
 	// The daemon has another working folder.
 	if asked.Project, err = filepath.Abs(flags.Arg(0)); err != nil {
 		fmt.Fprintf(stderr, "bulkhead: %v\n", err)
 		return exitFailed
 	}
 	done, err := daemon.Start(ctx, state, asked, func(news string) { fmt.Fprintln(stderr, news) })
+	return report(done, err, stdout, stderr)
+}
+
+// limitFlags adds a flag for each limit of a run, and returns how to read them.
+func limitFlags(flags *flag.FlagSet, usual ledger.Limits) func() ledger.Limits {
+	most := flags.Float64("dollars", dollars(usual.Cost), "the most the run may spend")
+	steps := flags.Int("steps", usual.Steps, "the most requests it may send to the model")
+	minutes := flags.Float64("minutes", usual.Time.Minutes(), "the most minutes Claude Code may work")
+	return func() ledger.Limits {
+		return ledger.Limits{Cost: ledger.MicroUSD(*most * 1e6), Steps: *steps, Time: time.Duration(*minutes * float64(time.Minute))}
+	}
+}
+
+// report says how a run ended, and what its owner can do now.
+func report(done ledger.Run, err error, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "bulkhead: %v\n", err)
 		return exitFailed
@@ -189,12 +234,22 @@ func runGoal(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if done.Result != "" {
 		fmt.Fprintf(stdout, "%s\n\n", done.Result)
 	}
-	about := ""
-	if done.Spent.Estimated {
-		about = "about "
+	if done.State == ledger.Stopped {
+		raise := ""
+		switch done.Stop {
+		case ledger.AtCost, ledger.AtSteps, ledger.AtTime:
+			raise = fmt.Sprintf("-%s MORE ", done.Stop)
+		}
+		fmt.Fprintf(stdout, "run %s is stopped after %d steps and %s; until %s it can go on with: bulkhead resume %s%s\nread what it did so far with: bulkhead review %s\n",
+			done.ID, done.Spent.Steps, spent(done), done.Kept.Local().Format(clock), raise, done.ID, done.ID)
+		fmt.Fprintf(stderr, "bulkhead: %s\n", done.Problem)
+		return exitFailed
 	}
-	fmt.Fprintf(stdout, "run %s is over; it took %d steps and %s$%.2f\nread its patch with: bulkhead review %s\n",
-		done.ID, done.Spent.Steps, about, float64(done.Spent.Cost)/1e6, done.ID)
+	fmt.Fprintf(stdout, "run %s is over; it took %d steps and %s\nread its patch with: bulkhead review %s\n",
+		done.ID, done.Spent.Steps, spent(done), done.ID)
+	if left := proofNote(done); left != "" {
+		fmt.Fprintf(stdout, "it %s; see: bulkhead proof %s\n", left, done.ID)
+	}
 	if done.Problem != "" {
 		fmt.Fprintf(stderr, "bulkhead: the run did not end well: %s\n", done.Problem)
 		return exitFailed
@@ -202,45 +257,63 @@ func runGoal(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// runPatch runs review or land.
-func runPatch(ctx context.Context, command string, args []string, stdout, stderr io.Writer) int {
-	var state string
-	flags := newFlags(command, &state, stderr)
-	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
-		return exitOK
-	} else if err != nil {
-		return exitUsage
-	}
-	if state == "" || flags.NArg() != 1 {
-		fmt.Fprintf(stderr, "bulkhead: %s needs one run\n\n%s", command, usage)
-		return exitUsage
-	}
-	if err := reviewOrLand(ctx, command, state, flags.Arg(0), stdout); err != nil {
-		fmt.Fprintf(stderr, "bulkhead: %v\n", err)
-		return exitFailed
-	}
-	return exitOK
+// kill stops a run, or ends one that is stopped.
+func kill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runCommand("kill", args, stderr, "one run", 1, nil, func(state string, args []string) error {
+		done, err := daemon.Kill(ctx, state, args[0])
+		if err != nil {
+			return err
+		}
+		if done.State == ledger.Stopped {
+			fmt.Fprintf(stdout, "run %s is stopped; until %s it can go on with: bulkhead resume %s\nend it for good with: bulkhead kill %s\n",
+				done.ID, done.Kept.Local().Format(clock), done.ID, done.ID)
+			return nil
+		}
+		fmt.Fprintf(stdout, "run %s is %s, and its guest is gone\n", done.ID, done.State)
+		return nil
+	})
 }
 
-func reviewOrLand(ctx context.Context, command, state, id string, stdout io.Writer) (err error) {
-	// Opening the records would make them, in whatever folder was named.
-	if _, err := os.Stat(workspace.Records(state)); err != nil {
-		return fmt.Errorf("no runs in %s: %w", state, err)
-	}
-	records, err := ledger.Open(workspace.Records(state))
-	if err != nil {
+// resume has a stopped run go on, and ends as run does.
+func resume(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var limits func() ledger.Limits
+	status := exitOK
+	failed := runCommand("resume", args, stderr, "one run", 1, func(flags *flag.FlagSet) {
+		limits = limitFlags(flags, ledger.Limits{})
+	}, func(state string, args []string) error {
+		done, err := daemon.Resume(ctx, state, run.Resume{Run: args[0], Limits: limits()}, func(news string) { fmt.Fprintln(stderr, news) })
+		status = report(done, err, stdout, stderr)
+		return nil
+	})
+	return max(status, failed)
+}
+
+// runPatch runs review or land.
+func runPatch(ctx context.Context, command string, args []string, stdout, stderr io.Writer) int {
+	return runCommand(command, args, stderr, "one run", 1, nil, func(state string, args []string) error {
+		return withRecords(state, func(records *ledger.Ledger) error {
+			if command == "review" {
+				return review(ctx, records, state, args[0], stdout)
+			}
+			branch, err := workspace.Land(ctx, records, state, args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "run %s is on the new branch %s; no working copy was changed\n", args[0], branch)
+			return nil
+		})
+	})
+}
+
+func review(ctx context.Context, records *ledger.Ledger, state, id string, stdout io.Writer) error {
+	if err := workspace.Review(ctx, records, state, id, stdout); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, records.Close()) }()
-	if command == "review" {
-		return workspace.Review(ctx, records, state, id, stdout)
+	run, err := records.Get(ctx, id)
+	if left := proofNote(run); err == nil && left != "" {
+		fmt.Fprintf(stdout, "\nThis patch %s\n", left)
 	}
-	branch, err := workspace.Land(ctx, records, state, id)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "run %s is on the new branch %s; no working copy was changed\n", id, branch)
-	return nil
+	return err
 }
 
 // firstLine reads one line, unless ctx ends first: somebody may start the

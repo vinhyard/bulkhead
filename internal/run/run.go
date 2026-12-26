@@ -1,6 +1,7 @@
 // Package run takes one goal through one guest: it makes the guest, checks its
 // wall, brings the project and its tools in, runs Claude Code, brings the patch
-// out and deletes the guest, whatever happened in between.
+// out and deletes the guest, whatever happened in between. Only the guest of a run
+// that was stopped stays for a while, shut down, so that the run can go on.
 package run
 
 import (
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +34,9 @@ const (
 	memoryMiB = 2048
 )
 
+// Kept is how long the guest of a stopped run stays.
+const Kept = 24 * time.Hour
+
 // Runner runs goals, one at a time.
 type Runner struct {
 	Engine engine.Engine
@@ -46,12 +51,17 @@ type Runner struct {
 	PlanToken string
 	// State is the daemon's folder.
 	State string
+	// Keep is how long the guest of a stopped run stays.
+	Keep time.Duration
 	// Image returns the image for guests, and makes it first if needed.
 	Image func(context.Context) (string, error)
 	// Forwarding reports whether the Mac passes traffic between its networks.
 	Forwarding func() (bool, error)
 
 	one sync.Mutex
+
+	mu  sync.Mutex
+	now *going // nil while no run is going on
 }
 
 // Request is one goal for one project.
@@ -61,8 +71,12 @@ type Request struct {
 	// Commit is where the guest starts: anything Git takes for a commit.
 	Commit string
 	Goal   string
-	Model  string
-	Limits ledger.Limits
+	// Details, Require and Fixes are as in ledger.Run.
+	Details string
+	Require []ledger.ProofKind
+	Fixes   string
+	Model   string
+	Limits  ledger.Limits
 }
 
 func (r Request) check() error {
@@ -71,30 +85,111 @@ func (r Request) check() error {
 		return fmt.Errorf("the project %q must be an absolute path", r.Project)
 	case strings.TrimSpace(r.Goal) == "":
 		return errors.New("a run needs a goal")
-	case len(r.Goal) > 1<<20:
+	case len(r.Goal)+len(r.Details) > 1<<20:
 		return errors.New("the goal is over 1 MiB")
 	case !gateway.Offers(r.Model):
 		return fmt.Errorf("the gateway lets no model %q through", r.Model)
 	case r.Limits.Cost <= 0 || r.Limits.Steps <= 0 || r.Limits.Time <= 0:
 		return errors.New("a run needs a limit on dollars, steps and time, each above zero")
 	}
+	for _, kind := range r.Require {
+		if !slices.Contains(ledger.ProofKinds, kind) {
+			return fmt.Errorf("there is no proof %q", kind)
+		}
+	}
 	return nil
 }
 
-// Run does one goal and returns the run's record as it ended. say gets a line
-// for the owner whenever there is news, safe to show in a terminal. An error
-// means that the run was interrupted, or never began and has no record.
-func (r *Runner) Run(ctx context.Context, q Request, say func(string)) (ledger.Run, error) {
+// Resume asks for a stopped run to go on.
+type Resume struct {
+	Run string
+	// Limits replace the run's own, which count from its first start. Zero leaves
+	// one as it is.
+	Limits ledger.Limits
+}
+
+// going is a run on its way. Its owner can stop it from another program.
+type going struct {
+	id   string
+	done chan struct{} // closed once the record says how it ended
+
+	mu    sync.Mutex
+	stop  context.CancelCauseFunc // ends what the run is doing; nil once it is over anyway
+	asked bool
+}
+
+// ask has the run stop, unless it is coming to its end already.
+func (g *going) ask() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.asked = true
+	if g.stop != nil {
+		g.stop(errOwner)
+	}
+}
+
+// now sets what ask ends from here on. It returns false if ask came first.
+func (g *going) now(stop context.CancelCauseFunc) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stop = stop
+	return !g.asked
+}
+
+// cut is why a run was stopped from the outside.
+type cut struct {
+	stop ledger.Stop
+	why  string
+}
+
+func (c cut) Error() string { return c.why }
+
+var (
+	errOwner = cut{ledger.ByOwner, "its owner stopped this run"}
+	errDied  = errors.New("the daemon ended during the run")
+	errOne   = errors.New("another run is going on, and this Mac holds one guest at a time")
+)
+
+// begin makes a run the one that is going on. owner ends when the program that
+// asked for the run goes away, which stops the run. end must be called.
+func (r *Runner) begin(ctx, owner context.Context, id string) (_ context.Context, g *going, cancel context.CancelCauseFunc, end func()) {
+	ctx, cancel = context.WithCancelCause(ctx)
+	g = &going{id: id, done: make(chan struct{}), stop: cancel}
+	r.mu.Lock()
+	r.now = g
+	r.mu.Unlock()
+	ignore := context.AfterFunc(owner, g.ask)
+	return ctx, g, cancel, func() {
+		ignore()
+		r.mu.Lock()
+		r.now = nil
+		r.mu.Unlock()
+		close(g.done)
+		cancel(nil)
+	}
+}
+
+// Run does one goal and returns the run's record as it ended: Done, or Stopped
+// with its guest kept. say gets a line for the owner whenever there is news, safe
+// to show in a terminal. An error means that the run was interrupted, or never
+// began and has no record.
+//
+// The run is interrupted if ctx ends, and stopped if owner does.
+func (r *Runner) Run(ctx, owner context.Context, q Request, say func(string)) (ledger.Run, error) {
 	if err := q.check(); err != nil {
 		return ledger.Run{}, err
 	}
 	if !r.one.TryLock() {
-		return ledger.Run{}, errors.New("another run is going on, and this Mac holds one guest at a time")
+		return ledger.Run{}, errOne
 	}
 	defer r.one.Unlock()
 	if err := r.mayStart(); err != nil {
 		return ledger.Run{}, err
 	}
+	id := strings.ToLower(rand.Text()[:10])
+	daemon := ctx
+	ctx, g, cancel, end := r.begin(ctx, owner, id)
+	defer end()
 	project, err := workspace.Open(ctx, q.Project)
 	if err != nil {
 		return ledger.Run{}, err
@@ -124,51 +219,252 @@ func (r *Runner) Run(ctx context.Context, q Request, say func(string)) (ledger.R
 		return ledger.Run{}, err
 	}
 
-	id := strings.ToLower(rand.Text()[:10])
-	record := ledger.Run{ID: id, Project: project.GitDir, Commit: commit, Goal: q.Goal, Profile: "sealed",
-		Engine: r.Name, Guest: "run-" + id, State: ledger.Running, Created: time.Now(), Limits: q.Limits}
+	record := ledger.Run{ID: id, Project: project.GitDir, Commit: commit, Goal: q.Goal, Details: q.Details, Model: q.Model,
+		Profile: "sealed", Engine: r.Name, Guest: "run-" + id, State: ledger.Running, Created: time.Now(), Limits: q.Limits,
+		Require: q.Require, Fixes: q.Fixes}
 	if err := r.Records.Add(ctx, record); err != nil {
 		return ledger.Run{}, err
 	}
-	say("run " + id)
-	token, err := r.Gateway.Add(ctx, id, gateway.Allow{})
+	j := job{Runner: r, record: record, project: project, needed: needed, image: image, daemon: daemon, going: g, cancel: cancel}
+	defer j.keepNews(say)()
+	j.say("run " + id)
+	if q.Fixes != "" {
+		err = r.Records.Update(ctx, q.Fixes, func(failed *ledger.Run) error {
+			failed.FixedBy = id
+			return nil
+		})
+	}
 	var ended ending
 	if err == nil {
-		j := job{Runner: r, record: record, project: project, needed: needed, image: image, model: q.Model, token: token, say: say}
-		ended, err = j.do(ctx)
+		ended, err = j.do(ctx, j.prepare)
 	}
-	// From here on the owner's interrupt must not leave anything behind.
-	ctx = context.WithoutCancel(ctx)
-	r.Gateway.End(id)
-	if left := r.Engine.Delete(ctx, record.Guest); left != nil {
-		// The record still says the run is going on, so the next daemon's Recover
-		// finds the guest.
-		return record, errors.Join(err, fmt.Errorf("the guest is still there, and is deleted when the daemon starts again: %w", left))
+	if err == errOwner {
+		ended, err = ending{problem: errOwner.why + " before Claude Code started"}, nil
 	}
-	return r.finish(ctx, id, ended, err)
+	return j.settle(ctx, ended, err)
+}
+
+// Resume has a stopped run go on in the guest it had, and returns like Run. If it
+// fails before Claude Code starts, the run is Stopped as before.
+func (r *Runner) Resume(ctx, owner context.Context, q Resume, say func(string)) (ledger.Run, error) {
+	if !r.one.TryLock() {
+		return ledger.Run{}, errOne
+	}
+	defer r.one.Unlock()
+	if err := r.mayStart(); err != nil {
+		return ledger.Run{}, err
+	}
+	before, err := r.Records.Get(ctx, q.Run)
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	project, err := workspace.Open(ctx, before.Project)
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	daemon := ctx
+	ctx, g, cancel, end := r.begin(ctx, owner, q.Run)
+	defer end()
+	record := before
+	// Running before anything happens to the guest: if the daemon dies from here
+	// on, nobody knows what state the guest is in.
+	err = r.Records.Update(ctx, q.Run, func(run *ledger.Run) error {
+		if err := r.mayResume(*run, time.Now()); err != nil {
+			return err
+		}
+		before = *run
+		if err := raise(run, q.Limits); err != nil {
+			return err
+		}
+		run.State, run.Kept, run.Stop, run.Problem = ledger.Running, time.Time{}, "", ""
+		record = *run
+		return nil
+	})
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	j := job{Runner: r, record: record, project: project, daemon: daemon, going: g, cancel: cancel}
+	defer j.keepNews(say)()
+	j.say("run " + record.ID + " goes on")
+	ended, err := j.do(ctx, j.wake)
+	if err != nil && !j.started {
+		return j.putBack(ctx, before, err)
+	}
+	return j.settle(ctx, ended, err)
+}
+
+func (r *Runner) mayResume(run ledger.Run, now time.Time) error {
+	switch {
+	case run.State != ledger.Stopped:
+		return fmt.Errorf("run %s is %s, and only a run that is %s can go on", run.ID, run.State, ledger.Stopped)
+	case run.Engine != r.Name:
+		return fmt.Errorf("the guest of run %s is one of the engine %s", run.ID, run.Engine)
+	case !now.Before(run.Kept):
+		return fmt.Errorf("run %s was stopped too long ago, and its guest is gone", run.ID)
+	}
+	return nil
+}
+
+// raise sets a run's new limits. It refuses if the run would only stop again.
+func raise(run *ledger.Run, to ledger.Limits) error {
+	old := run.Limits
+	if to.Cost != 0 {
+		run.Limits.Cost = to.Cost
+	}
+	if to.Steps != 0 {
+		run.Limits.Steps = to.Steps
+	}
+	if to.Time != 0 {
+		run.Limits.Time = to.Time
+	}
+	// A run stops at its dollars before it has spent them all, once the next
+	// request could cost more than is left.
+	switch {
+	case run.Limits.Cost <= run.Spent.Cost || run.Stop == ledger.AtCost && run.Limits.Cost <= old.Cost:
+		return fmt.Errorf("run %s used up its $%.2f; raise the limit with -dollars", run.ID, float64(old.Cost)/1e6)
+	case run.Limits.Steps <= run.Spent.Steps:
+		return fmt.Errorf("run %s used up its %d steps; raise the limit with -steps", run.ID, old.Steps)
+	case run.Limits.Time <= run.Spent.Time:
+		return fmt.Errorf("run %s used up its %s; raise the limit with -minutes", run.ID, old.Time)
+	}
+	return nil
+}
+
+// Kill stops a run for its owner and returns its record once it has stopped. The
+// guest of a run at work is kept as after a limit. A run that had stopped already
+// is ended for good, and its guest deleted.
+func (r *Runner) Kill(ctx context.Context, id string) (ledger.Run, error) {
+	r.mu.Lock()
+	g := r.now
+	r.mu.Unlock()
+	if g != nil && g.id == id {
+		g.ask()
+		select {
+		case <-g.done:
+		case <-ctx.Done():
+			return ledger.Run{}, ctx.Err()
+		}
+		return r.Records.Get(ctx, id)
+	}
+	err := r.Records.Update(ctx, id, func(run *ledger.Run) error {
+		if run.State != ledger.Stopped {
+			return fmt.Errorf("run %s is %s, so there is nothing to stop", id, run.State)
+		}
+		// Its time is over. If the daemon dies before the guest is deleted, the
+		// next one sees that too.
+		if now := time.Now(); now.Before(run.Kept) {
+			run.Kept = now
+		}
+		return nil
+	})
+	if err != nil {
+		return ledger.Run{}, err
+	}
+	return r.expire(ctx, id)
+}
+
+// expire deletes the guest of a stopped run whose time is over. Its patch stays.
+func (r *Runner) expire(ctx context.Context, id string) (ledger.Run, error) {
+	run, err := r.Records.Get(ctx, id)
+	if err != nil || run.Engine != r.Name || run.State != ledger.Stopped || run.Kept.IsZero() || time.Now().Before(run.Kept) {
+		return run, err
+	}
+	// Nobody resumes it meanwhile: its time is over.
+	if err := r.Engine.Delete(ctx, run.Guest); err != nil {
+		return run, fmt.Errorf("delete the guest of run %s: %w", id, err)
+	}
+	return r.write(ctx, id, func(run *ledger.Run) {
+		run.State, run.Ended, run.Kept = ledger.Done, time.Now(), time.Time{}
+	})
+}
+
+// Tidy deletes the guests of stopped runs whose time is over.
+func (r *Runner) Tidy(ctx context.Context) error {
+	runs, err := r.Records.All(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, run := range runs {
+		if run.State == ledger.Stopped {
+			_, err := r.expire(ctx, run.ID)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (r *Runner) cache() string { return filepath.Join(r.State, "cache") }
 
 // ending is how a run came to its end.
-type ending struct{ result, problem string }
+type ending struct {
+	result, problem string
+	// stop is what stopped it, and empty if Claude Code ended by itself.
+	stop ledger.Stop
+	// proof is what the patch needs, and nil if there is no patch.
+	proof []ledger.Proof
+}
+
+// settle ends a run. If it was stopped, its guest is shut down and kept; in every
+// other case the guest is deleted.
+func (j *job) settle(ctx context.Context, ended ending, failed error) (ledger.Run, error) {
+	r, id, guest := j.Runner, j.record.ID, j.record.Guest
+	// From here on nothing must be left behind, whoever has gone away.
+	ctx = context.WithoutCancel(ctx)
+	if failed == nil && ended.stop != "" {
+		failed = r.Engine.Stop(ctx, guest)
+		if failed == nil {
+			return r.write(ctx, id, func(run *ledger.Run) {
+				run.State, run.Stop, run.Kept = ledger.Stopped, ended.stop, time.Now().Add(r.Keep)
+				run.Result, run.Problem, run.Proof = ended.result, ended.problem, ended.proof
+			})
+		}
+	}
+	if left := r.Engine.Delete(ctx, guest); left != nil {
+		// The record still says the run is going on, so the next daemon's Recover
+		// finds the guest.
+		return j.record, errors.Join(failed, fmt.Errorf("the guest is still there, and is deleted when the daemon starts again: %w", left))
+	}
+	return r.finish(ctx, id, ended, failed)
+}
+
+// putBack makes a run that could not go on Stopped again, as it was before.
+func (j *job) putBack(ctx context.Context, before ledger.Run, failed error) (ledger.Run, error) {
+	ctx = context.WithoutCancel(ctx)
+	if err := j.Engine.Stop(ctx, before.Guest); err != nil {
+		return j.settle(ctx, ending{}, errors.Join(failed, err))
+	}
+	run, err := j.write(ctx, before.ID, func(run *ledger.Run) {
+		run.State, run.Kept, run.Stop, run.Problem, run.Limits = ledger.Stopped, before.Kept, before.Stop, before.Problem, before.Limits
+	})
+	return run, errors.Join(fmt.Errorf("run %s could not go on, and is stopped as before: %w", before.ID, failed), err)
+}
 
 // finish writes the end of a run into its record.
 func (r *Runner) finish(ctx context.Context, id string, ended ending, failed error) (ledger.Run, error) {
-	err := r.Records.Update(ctx, id, func(record *ledger.Run) error {
-		record.State, record.Ended = ledger.Done, time.Now()
-		record.Result, record.Problem = ended.result, ended.problem
+	run, err := r.write(ctx, id, func(run *ledger.Run) {
+		run.State, run.Ended, run.Kept = ledger.Done, time.Now(), time.Time{}
+		run.Result, run.Problem, run.Proof = ended.result, ended.problem, ended.proof
 		if failed != nil {
-			record.State, record.Problem = ledger.Interrupted, failed.Error()
+			run.State, run.Problem = ledger.Interrupted, failed.Error()
 		}
+	})
+	return run, errors.Join(failed, err)
+}
+
+// write changes a run's record and returns it as it is then.
+func (r *Runner) write(ctx context.Context, id string, change func(*ledger.Run)) (ledger.Run, error) {
+	err := r.Records.Update(ctx, id, func(run *ledger.Run) error {
+		change(run)
 		return nil
 	})
-	record, got := r.Records.Get(ctx, id)
-	return record, errors.Join(failed, err, got)
+	run, got := r.Records.Get(ctx, id)
+	return run, errors.Join(err, got)
 }
 
 // Recover ends the runs that were going on when an earlier daemon died, and
-// deletes their guests. Call it before the first Run.
+// deletes their guests. A run that had stopped by then lost nothing, and keeps
+// its guest until its time is over. Call it before the first Run.
 func (r *Runner) Recover(ctx context.Context) error {
 	records, err := r.Records.All(ctx)
 	if err != nil {
@@ -176,19 +472,18 @@ func (r *Runner) Recover(ctx context.Context) error {
 	}
 	var errs []error
 	for _, record := range records {
-		if record.Engine != r.Name || record.State != ledger.Running && record.State != ledger.Waiting && record.State != ledger.Stopped {
+		cut := record.State == ledger.Running || record.State == ledger.Waiting || record.State == ledger.Stopped && record.Kept.IsZero()
+		if record.Engine != r.Name || !cut {
 			continue
 		}
 		if err := r.Engine.Delete(ctx, record.Guest); err != nil {
 			errs = append(errs, fmt.Errorf("delete the guest of run %s: %w", record.ID, err))
 			continue
 		}
-		_, err := r.finish(ctx, record.ID, ending{}, errDied)
-		if err = errors.Join(err); !errors.Is(err, errDied) {
-			errs = append(errs, err)
-		}
+		_, err := r.write(ctx, record.ID, func(run *ledger.Run) {
+			run.State, run.Ended, run.Problem = ledger.Interrupted, time.Now(), errDied.Error()
+		})
+		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, r.Tidy(ctx))...)
 }
-
-var errDied = errors.New("the daemon ended during the run")

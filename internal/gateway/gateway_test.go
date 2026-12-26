@@ -471,6 +471,36 @@ func TestTheTimeARunIsStoppedDoesNotCount(t *testing.T) {
 	}
 }
 
+// Goal: a stopped run "continues". A reply that comes in late from before the stop
+// is charged, but must not stop the run that goes on again.
+func TestALateReplyDoesNotStopARunThatGoesOn(t *testing.T) {
+	d := newDesk(t, false, DefaultDay)
+	token := d.run("r1", ledger.Limits{Cost: 2_000_000, Steps: 1, Time: time.Hour}, Allow{})
+	end := d.hang(token)
+	if r := d.send(token, message("hello")); r.status != 429 {
+		t.Fatalf("a second step got %d %s", r.status, r.body)
+	}
+	if limit, why := d.gate.End("r1"); limit != ledger.AtSteps || why != "this run reached its limit of 1 steps" {
+		t.Errorf("the gateway says the run stopped at %q: %s", limit, why)
+	}
+	if err := d.ledger.Update(t.Context(), "r1", func(r *ledger.Run) error { r.State = ledger.Running; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.gate.Add(t.Context(), "r1", Allow{}); err == nil {
+		t.Error("the run may send more while nobody knows what its open request costs")
+	}
+	end()
+	d.gate.kill() // the request goes on without the guest until the gateway gives it up
+	for stop := time.Now().Add(20 * time.Second); d.record("r1").Spent.Cost == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(stop) {
+			t.Fatal("the late reply was never charged")
+		}
+	}
+	if state := d.record("r1").State; state != ledger.Running {
+		t.Errorf("the run is %s", state)
+	}
+}
+
 // Bug: when Anthropic could not count a request, the run was stopped as if it
 // had reached its limit.
 func TestAFailedCountDoesNotStopTheRun(t *testing.T) {

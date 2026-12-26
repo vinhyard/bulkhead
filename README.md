@@ -4,9 +4,9 @@ Bulkhead runs a coding agent in its own small, throwaway Linux VM on a Mac. The
 agent can reach only what its run allows, and only a patch comes back out. It is
 one Go program: a daemon that owns the runs, and a command line that talks to it.
 
-One run at a time works: a goal goes in, a patch comes back. Still missing are
-websites a run may reach, questions to you during a run, and commands to list,
-watch, stop and resume runs.
+One run at a time works: a goal goes in, a patch comes back, and you can list, watch,
+stop and resume runs. Still missing are websites a run may reach and questions to you
+during a run.
 
 ## Run something
 
@@ -18,22 +18,56 @@ go build -o bulkhead ./cmd/bulkhead
 ./bulkhead daemon -pay plan                       # leave it running; see "Paying with a Claude plan"
 ./bulkhead run ~/code/game "Fix the failing test" # in another terminal
 ./bulkhead review RUN                             # RUN is the name that run printed
+./bulkhead proof RUN                              # what it still needs before it lands
 ./bulkhead land RUN
 ```
 
 The first time, the daemon downloads OpenShell and the run builds the guest image,
-which takes a few minutes. `run` ends with status 0 only if the run ended as it should. Interrupting
-it, or the daemon, ends the run and deletes its guest.
+which takes a few minutes. `run` ends with status 0 only if the run ended as it should.
+Interrupting it stops the run, as `kill` does.
 
 | Setting of `run` | Without it |
 | --- | --- |
 | `-dollars` | 2 |
+| `-steps`, the requests to the model | 200 |
 | `-minutes` | 60 |
+| `-proof ci,studio,mac` | what Claude Code says; see "Proof" |
 | `-model` | `claude-opus-5-6` |
 | `-commit` | `HEAD` |
 
 Every command takes `-state FOLDER`, the folder for records, logs and downloads. It
 is `~/.bulkhead` otherwise.
+
+## Watch, stop and resume runs
+
+| Command | Does |
+| --- | --- |
+| `bulkhead ps` | lists the live runs and the 20 newest that are over; `-all` lists all |
+| `bulkhead top` | shows the live runs, what the working one does and the day's spending, every two seconds |
+| `bulkhead log RUN` | shows what the run did and what each request cost |
+| `bulkhead kill RUN` | stops a run at work; ends a stopped one for good |
+| `bulkhead resume RUN` | has a stopped run go on; `-dollars`, `-steps` and `-minutes` set new limits |
+
+| State | Means | Next |
+| --- | --- | --- |
+| running | its guest works | |
+| waiting | its guest waits for your answer; nothing asks yet | |
+| stopped | it reached a limit or you stopped it; its guest is shut down | `resume` within 24 hours |
+| interrupted | the daemon or the guest ended during the run; its guest is gone | `run` it again |
+| done | it is over and its guest is gone | `review`, `proof`, `land` |
+| landed | its patch is on a branch of the project | |
+
+**A stopped run keeps its guest for 24 hours**, also while no daemon runs. `resume`
+starts that guest again, and Claude Code goes on with the same conversation in the same
+files. What was finished is not done or charged again, but the model reads the
+conversation so far again, as with every request. A run that stopped at its own dollars,
+steps or minutes needs a higher limit first. Limits count from the run's first start, so
+a run that spent $2 of $2 goes on with `-dollars 4` and can spend $2 more. After 24 hours
+the guest is deleted, and what the run did until it stopped stays as its patch.
+
+**A crash ends a run.** If the daemon or the guest dies while a run is at work, nobody
+knows what state its files are in. The next daemon marks the run interrupted and deletes
+its guest. Its log stays.
 
 ## What OpenShell does, and what Bulkhead does
 
@@ -80,8 +114,9 @@ The measurement also shaped the engine interface:
 
 A guest runs a pinned Debian with the usual build tools, Python, Git and a pinned
 Claude Code, as a user that is not root. It has no folder of the Mac, no SSH agent
-and none of your settings. It is deleted when its run ends. If the daemon is killed,
-its guest dies with it, and the next daemon deletes what is left.
+and none of your settings. It is deleted when its run is over; only a stopped run keeps
+its guest for a while, shut down. If the daemon is killed, a guest at work dies with it,
+and the next daemon deletes what is left.
 
 Before anything of yours goes in, Bulkhead checks each guest:
 
@@ -91,6 +126,10 @@ Before anything of yours goes in, Bulkhead checks each guest:
 - With an engine that gives guests a network interface, the Mac must not forward
   traffic between its networks. Bulkhead looks again every second and ends the guest
   if that changes. OpenShell gives none.
+
+A guest that goes on after a stop is checked again. It holds your project by then, and
+what it says about itself counts for less, but the Mac still sees a connection to
+another port.
 
 A website that a run is allowed by name must have a public address. A name that
 leads to the Mac, your network or another private address does not resolve in the
@@ -174,12 +213,42 @@ and checks each result against the ID the patch gives. It refuses a patch that
 
 | Command | Does |
 | --- | --- |
+| `bulkhead proof RUN` | says what the patch still needs, and puts it on the branch `bulkhead-proof/RUN` for those checks |
 | `bulkhead review RUN` | shows the patch; hooks, CI, scripts, build files, Git settings and links come first |
 | `bulkhead land RUN` | puts it on the new branch `bulkhead/RUN`, one commit after the one the run started from |
 
-Until `land`, nothing of a run is in the project. `land` changes no working copy
-and runs no hook; merging the branch is up to you. **Code you merge runs like any
+Until `proof` or `land`, nothing of a run is in the project. Both change no working copy
+and run no hook; merging the branch is up to you. **Code you merge runs like any
 other**, and these checks do not judge what it does, so read the review.
+
+### Proof
+
+A guest cannot run everything a patch needs. So each patch says what is still to be
+shown, and `land` refuses it until all of that has passed:
+
+| Proof | Is |
+| --- | --- |
+| `ci` | the project's own hosted checks |
+| `studio` | a check in Roblox Studio |
+| `mac` | a build or a check on a real Mac |
+
+Claude Code names them at the end of its work. If it names none of the three and does not
+say "none" either, the patch needs `ci`. A guest could leave out what it should name, so
+`run -proof` sets what a patch needs whatever the guest says.
+
+Bulkhead cannot see these checks. Whoever makes one, a person or an agent on the Mac,
+takes the branch `bulkhead-proof/RUN` and then says what came of it:
+
+```sh
+bulkhead proof RUN studio passed
+bulkhead proof RUN ci passed
+bulkhead proof RUN ci failed < output.txt
+```
+
+The last one starts a new run. Its guest starts from the failed patch, and Claude Code
+gets the first goal and the last 32 KB of the output. The new run has the first one's
+limits, and its patch needs all the proof the first one did, because it holds both
+changes. **Read the review before you give a patch to hosted checks**: they run its code.
 
 ## The model gateway
 
@@ -217,8 +286,8 @@ can cost; afterwards it charges what the model reported. Requests in parallel co
 together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
 counter for the exact size, which adds one round trip. Near a limit it also shortens
 the reply, to no less than 4,096 tokens. Then it answers 429 with
-`x-should-retry: false`, which ends Claude Code at once. The run is then over: what it
-did until then comes back as its patch, and its guest is deleted.
+`x-should-retry: false`, which ends Claude Code at once. The run is then stopped: what it
+did so far comes back as its patch, and its guest is kept for 24 hours.
 
 A request that fails for another reason, such as no connection to the model, gets a
 502 that Claude Code may retry. A run may have 12 requests open at once.
@@ -250,7 +319,7 @@ field's. One that a guest writes in another form, such as base64, is not recogni
 | `cmd/bulkhead` | the program, and the one list of engines |
 | `internal/cli` | the command line |
 | `internal/daemon` | the long-running half, and the socket the command line uses |
-| `internal/run` | one run from start to end: the wall check, Claude Code, the clean-up |
+| `internal/run` | one run from start to end: the wall check, Claude Code, stop and resume, the clean-up |
 | `internal/image` | the guest image |
 | `internal/tools` | a project's own tools |
 | `internal/engine` | the engine interface and the rules every engine keeps |

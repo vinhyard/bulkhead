@@ -21,6 +21,7 @@ import time
 import gate
 import guest
 import image
+import life
 from mac import Mac, listening, mac_address, other_ports, processes, say, until
 from policy import EVERYWHERE, GATE, GUEST_HOST, LOOPBACK, MODEL, OPENED, SEALED
 
@@ -323,6 +324,7 @@ def main():
     parser.add_argument("--minutes", type=float, default=10, help="length of check 5; 0 skips it (default 10)")
     parser.add_argument("--only-gate", action="store_true", help="run only check 6, Bulkhead's gateway")
     parser.add_argument("--only-guest", action="store_true", help="run only check 7, whole runs in guests")
+    parser.add_argument("--only-runs", action="store_true", help="run only check 8, stopping and resuming runs")
     parser.add_argument("--results", default="vmcheck-results.jsonl", help="file for every single try")
     args = parser.parse_args()
     reason = refuse()
@@ -342,7 +344,7 @@ def main():
     files["opt/vmcheck/job.json"] = os.path.join(gate.ROOT, "internal/gateway/modeltest/job.json")
     with open(args.results, "w") as results:
         checks = Checks(mac, image.build(CACHE, files), results)
-        if not args.only_guest:
+        if not args.only_guest and not args.only_runs:
             checks.shell = OpenShell(CACHE)
             try:
                 if not args.only_gate:
@@ -353,8 +355,10 @@ def main():
                 gate.check(checks)
             finally:
                 checks.shell.close()
-        if not args.only_gate:
+        if not args.only_gate and not args.only_runs:
             guest.check(checks)
+        if not args.only_gate and not args.only_guest:
+            life.check(checks)
         say("every guest, process and temporary file is gone")
     return 1 if checks.failed else 0
 
