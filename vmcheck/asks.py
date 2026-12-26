@@ -97,7 +97,7 @@ class Asks(life.Life):
             ("ask_user", {"question": HOSTILE})) + " SAY<<%s>>" % HOSTILE)
         (id,), first = self.asks(1)
         run = self.record()["id"]
-        lines = [line for line in first.splitlines() if not line.startswith("| ")]
+        lines = [line for line in first.splitlines() if not line.startswith("|")]
         expected = ["run %s wants to read https://%s" % (run, DENIED), "Until this run is over, an approval lets out:",
                     "  reading anything at https://" + DENIED, "Even a request that only reads can carry your project's data in its address.",
                     "The guest gives this reason:", "Allow it with: bulkhead approve " + id, "Refuse it with: bulkhead deny " + id]

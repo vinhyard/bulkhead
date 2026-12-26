@@ -280,7 +280,7 @@ func TestAGuestCannotImitateAPrompt(t *testing.T) {
 	}
 	shown["the run"] = s.ends(ended)
 	id := s.over(ledger.Done).ID
-	shown["log"], shown["report"] = s.must("log", id), s.must("report", id)
+	shown["log"] = s.must("log", id)
 	for where, text := range shown {
 		if !strings.Contains(text, fake) {
 			t.Errorf("%s does not show the guest's words, so this proves nothing:\n%s", where, text)

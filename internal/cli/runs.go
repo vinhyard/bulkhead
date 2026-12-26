@@ -239,11 +239,11 @@ func showLog(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	})
 }
 
-// guests returns text that a guest had a say in as it fits into a line. If it is too
-// long for that, instead stands there and the text in marked lines below: a terminal
-// would break the line where the guest likes.
+// guests returns text that a guest had a say in as it fits into a line. If it does not
+// fit, instead stands there and the text in marked lines below: a terminal would break
+// the line where the guest likes.
 func guests(text, instead string) (line, below string) {
-	if len(text) <= broker.Width {
+	if len(text) <= broker.Width && !strings.Contains(text, "\n") {
 		return text, ""
 	}
 	return instead, "\n" + broker.Quote(text)

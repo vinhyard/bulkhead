@@ -150,7 +150,7 @@ Claude Code in a guest has four tools of Bulkhead's, at the gateway's address:
 A request looks like this, in `asks` and in the terminal of the run:
 
 ```
-run 7k2mqx4d9a wants to read https://docs.example.com
+run 7k2mqx4d5a wants to read https://docs.example.com
 Until this run is over, an approval lets out:
   reading anything at https://docs.example.com
 Even a request that only reads can carry your project's data in its address.
@@ -162,10 +162,10 @@ Refuse it with: bulkhead deny hq3v7xka
 
 **Bulkhead draws it, not the guest.** What an approval opens, and which files a result
 holds, is what the Mac worked out. The guest's own words stand below, and **each line of
-them starts with `| `**, also in `run` and `log`. Whatever could move the cursor or hide
+them starts with `|`**, also in `run` and `log`. Whatever could move the cursor or hide
 is spelled out, and such a line is at most 62 columns wide, or 79 with the date in `log`,
 since a terminal that broke it would show the rest without its mark. So believe no
-"approve" behind a `| `.
+"approve" behind a `|`.
 
 **An approval is for one request of one run.** It opens the website it names and nothing
 else, and ends with the run; a stopped run that goes on still has it. There is no command
@@ -319,9 +319,10 @@ It has no other branch, no remote, and none of the project's settings or hooks.
 Uncommitted work stays on the Mac. A Git worktree works like any other copy.
 Files kept by Git LFS arrive as their pointers.
 
-**Out:** one patch, and the notes it proposes. The guest wrote the patch, so Bulkhead treats it as hostile. Git
-never reads it: Bulkhead parses it, applies it to the files the run started from,
-and checks each result against the ID the patch gives. It refuses a patch that
+**Out:** one patch, and the notes it proposes. The guest wrote the patch, so Bulkhead
+treats it as hostile. Git never reads it: Bulkhead parses it, applies it to the files the
+run started from, and checks each result against the ID the patch gives. It refuses a
+patch that
 
 - is over 16 MB, changes over 2,000 files, or unpacks to over 64 MB
 - names a path over 1,024 bytes or 64 folders deep, or too many names in all
@@ -407,9 +408,9 @@ login token has to be in the guest, and dollars are then estimates at list price
 because no bill confirms them.
 
 **It stops a run** at its dollars, steps or minutes, by default $2, 200 and 60, and
-all runs at $20 a day. The time a guest waits for you does not count. Before a request goes out, the gateway sets aside the most it
-can cost; afterwards it charges what the model reported. Requests in parallel count
-together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
+all runs at $20 a day. The time a guest waits for you does not count. Before a request
+goes out, the gateway sets aside the most it can cost; afterwards it charges what the
+model reported. Requests in parallel count together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
 counter for the exact size, which adds one round trip. Near a limit it also shortens
 the reply, to no less than 4,096 tokens. Then it answers 429 with
 `x-should-retry: false`, which ends Claude Code at once. The run is then stopped: what it
