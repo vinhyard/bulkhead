@@ -21,7 +21,10 @@ func patchFile(state, id string) string { return filepath.Join(state, "patches",
 // Collect brings a run's patch out of its guest, checks it and keeps it in the
 // state folder. folder is where CopyIn put the project. The run must not be Done
 // yet: from then on its patch stays as the owner reviews it.
-func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run, folder string) error {
+//
+// secrets are what the guest held and must not come out. A patch that carries one
+// is refused, but a guest can write a secret so that nobody recognizes it.
+func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run, folder string, secrets ...string) error {
 	if run.State == ledger.Done || run.State == ledger.Landed {
 		return fmt.Errorf("run %s is %s, so its patch cannot change", run.ID, run.State)
 	}
@@ -37,8 +40,12 @@ func Collect(ctx context.Context, e engine.Engine, state string, run ledger.Run,
 	if err != nil {
 		return err
 	}
+	carries := c.carries(patch, secrets)
 	if err := c.close(); err != nil {
 		return err
+	}
+	if carries {
+		return refuse("it carries a token of the guest")
 	}
 	file := patchFile(state, run.ID)
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
@@ -80,6 +87,9 @@ func Review(ctx context.Context, records *ledger.Ledger, state, id string, w io.
 	c, err := checkRun(ctx, state, run)
 	if err != nil {
 		return err
+	}
+	if run.Problem != "" {
+		fmt.Fprintf(w, "This run did not end well: %s\n\n", Printable([]byte(run.Problem)))
 	}
 	return errors.Join(c.show(ctx, w), c.close())
 }

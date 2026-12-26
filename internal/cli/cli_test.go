@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -25,6 +26,18 @@ func (w watched) Close() error {
 	return w.Engine.Close()
 }
 
+// shortDir is a folder with a short path: the daemon's socket is in it, and macOS
+// takes no socket path over 103 bytes.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "bh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 // Goal: a second engine can be added without changing any caller. The command
 // line and the daemon take whatever engines the program was built with.
 func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
@@ -44,13 +57,13 @@ func TestCommandsUseWhateverEnginesTheyAreGiven(t *testing.T) {
 	}
 
 	// Goal: one program holds the daemon and the command line.
-	state := t.TempDir()
+	state := shortDir(t)
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	printed, write := io.Pipe()
 	ended := make(chan int, 1)
 	go func() {
-		code := Run(ctx, []string{"daemon", "-engine", "second", "-state", state, "-pay", "plan", "-port", "0"},
+		code := Run(ctx, []string{"daemon", "-engine", "second", "-state", state, "-pay", "plan", "-stdin", "-port", "0"},
 			engines, "", strings.NewReader("sk-ant-oat01-made-up\n"), write, io.Discard)
 		write.Close()
 		ended <- code
@@ -90,15 +103,16 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 	}{
 		{nil, "", 2, "usage:"},
 		{[]string{"lnad"}, "", 2, `unknown command "lnad"`},
-		{[]string{"run", "x"}, "", 2, `unknown command "run"`},
+		{[]string{"run", "project"}, "", 2, "run needs a project and one goal"},
 		{[]string{"engines", "x"}, "", 2, "engines takes no arguments"},
-		{[]string{"daemon", "-engine", "stand-in"}, "", 2, "needs -engine, -state"},
-		{[]string{"daemon", "-engine", "stand-in", "-state", t.TempDir(), "-pay", "plan"}, "\n", 1, "no credential"},
+		{[]string{"daemon", "-engine", "stand-in"}, "", 2, "needs -pay plan or -pay key"},
+		{[]string{"daemon", "-engine", "stand-in", "-state", t.TempDir(), "-pay", "plan", "-stdin"}, "\n", 1, "no credential"},
 		{[]string{"verify-log", "-state", t.TempDir()}, "", 1, "no such file"},
 		{[]string{"daemon", "-engine", "opneshell", "-state", t.TempDir(), "-pay", "key"}, "sk-ant-api03-made-up\n", 1,
 			`no engine named "opneshell"; this build has: stand-in`},
-		{[]string{"land", "r1"}, "", 2, "land needs -state and one run"},
-		{[]string{"review", "-state", empty}, "", 2, "review needs -state and one run"},
+		{[]string{"land"}, "", 2, "land needs one run"},
+		{[]string{"review", "-state", empty}, "", 2, "review needs one run"},
+		{[]string{"run", "-state", empty, ".", "Fix it"}, "", 1, "no daemon runs with the state folder " + empty},
 		{[]string{"land", "-state", empty, "r1"}, "", 1, "no runs in " + empty},
 	} {
 		var said bytes.Buffer
@@ -108,5 +122,41 @@ func TestAMistakeEndsWithANonZeroStatus(t *testing.T) {
 	}
 	if left, err := os.ReadDir(empty); err != nil || len(left) > 0 {
 		t.Errorf("a wrong folder was written to: %v, error %v", left, err)
+	}
+}
+
+// Goal: the plan token "rests in the owner's macOS Keychain". The daemon asks for
+// that one item, and starts with nothing but such a token.
+func TestThePlanTokenComesFromTheKeychain(t *testing.T) {
+	real := security
+	t.Cleanup(func() { security = real })
+	for _, c := range []struct {
+		name, answer, says string
+	}{
+		{"a plan token", "echo sk-ant-oat01-made-up", ""},
+		{"no such item", "echo 'The specified item could not be found in the keychain.' >&2; exit 44", "could not be found in the keychain"},
+		{"another credential", "echo sk-ant-api03-made-up", "is no plan token"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			security = filepath.Join(t.TempDir(), "security")
+			script := "#!/bin/sh\n[ \"$*\" = 'find-generic-password -s bulkhead-claude-token -w' ] || exit 64\n" + c.answer + "\n"
+			if err := os.WriteFile(security, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			opened := false
+			engines := engine.Set{"stand-in": func(context.Context, engine.Options) (engine.Engine, error) {
+				opened = true
+				return nil, errors.New("this engine only shows that the daemon got this far")
+			}}
+			var said bytes.Buffer
+			code := Run(t.Context(), []string{"daemon", "-engine", "stand-in", "-state", t.TempDir(), "-pay", "plan"},
+				engines, "", strings.NewReader(""), io.Discard, &said)
+			if want := c.says == ""; code != 1 || opened != want || !strings.Contains(said.String(), c.says) {
+				t.Errorf("status %d, engine opened %t, said %q; want status 1, %t and %q", code, opened, said.String(), want, c.says)
+			}
+			if strings.Contains(said.String(), "made-up") {
+				t.Errorf("it shows the credential: %q", said.String())
+			}
+		})
 	}
 }

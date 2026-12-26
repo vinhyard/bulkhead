@@ -4,10 +4,36 @@ Bulkhead runs a coding agent in its own small, throwaway Linux VM on a Mac. The
 agent can reach only what its run allows, and only a patch comes back out. It is
 one Go program: a daemon that owns the runs, and a command line that talks to it.
 
-It is not usable yet. So far the repository holds the engine interface, a
-stand-in engine, the run records, the way in and out for a project, the model
-gateway and the checks. `bulkhead run` does not exist, so nothing starts a run on
-the gateway or makes one to review yet.
+One run at a time works: a goal goes in, a patch comes back. Still missing are
+websites a run may reach, questions to you during a run, and commands to list,
+watch, stop and resume runs.
+
+## Run something
+
+It needs a Mac with Apple silicon, about 10 GB of free disk and
+`brew install e2fsprogs go`.
+
+```sh
+go build -o bulkhead ./cmd/bulkhead
+./bulkhead daemon -pay plan                       # leave it running; see "Paying with a Claude plan"
+./bulkhead run ~/code/game "Fix the failing test" # in another terminal
+./bulkhead review RUN                             # RUN is the name that run printed
+./bulkhead land RUN
+```
+
+The first time, the daemon downloads OpenShell and the run builds the guest image,
+which takes a few minutes. `run` ends with status 0 only if the run ended as it should. Interrupting
+it, or the daemon, ends the run and deletes its guest.
+
+| Setting of `run` | Without it |
+| --- | --- |
+| `-dollars` | 2 |
+| `-minutes` | 60 |
+| `-model` | `claude-opus-5-6` |
+| `-commit` | `HEAD` |
+
+Every command takes `-state FOLDER`, the folder for records, logs and downloads. It
+is `~/.bulkhead` otherwise.
 
 ## What OpenShell does, and what Bulkhead does
 
@@ -50,6 +76,81 @@ The measurement also shaped the engine interface:
 | In audit mode, its default, a denied request went through | has no way to ask for audit mode |
 | Guests reach the Mac by names OpenShell makes up, three of them | has the engine say which one to use, and refuses names known to mean the Mac |
 
+## What a guest is
+
+A guest runs a pinned Debian with the usual build tools, Python, Git and a pinned
+Claude Code, as a user that is not root. It has no folder of the Mac, no SSH agent
+and none of your settings. It is deleted when its run ends. If the daemon is killed,
+its guest dies with it, and the next daemon deletes what is left.
+
+Before anything of yours goes in, Bulkhead checks each guest:
+
+- OpenShell must run it with its `vm` driver, and every endpoint must be on `enforce`.
+- From inside, the guest must reach the gateway. It must reach no other port of the
+  Mac and no name server on the internet.
+- With an engine that gives guests a network interface, the Mac must not forward
+  traffic between its networks. Bulkhead looks again every second and ends the guest
+  if that changes. OpenShell gives none.
+
+A website that a run is allowed by name must have a public address. A name that
+leads to the Mac, your network or another private address does not resolve in the
+guest. Bulkhead reads the Mac's own networks when it sets a guest's limits, so a
+network the Mac joins later counts only from the next guest on.
+
+### A project's own tools
+
+A guest cannot download anything, so a project lists the tools its checks need in
+`.bulkhead/tools.json`, and commits that file:
+
+```json
+{"tools": [
+  {"name": "jq", "url": "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-arm64",
+   "sha256": "4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5"},
+  {"name": "ninja", "url": "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux-aarch64.zip",
+   "sha256": "5c25c6570b0155e95fce5918cb95f1ad9870df5768653afe128db822301a05a1", "bin": ["ninja"]}
+]}
+```
+
+Each is a program for Linux on arm64, or a `.zip` or `.tar` archive whose programs
+`bin` names. The Mac downloads them from public addresses only, checks their
+SHA-256 and unpacks them in the guest. A run uses the list of the commit it starts
+from, and `review` shows a changed list among the first things.
+
+## Paying with a Claude plan
+
+**This way is for your own use only**, with your own plan. Make a token that lasts up
+to a year, and put it in your macOS Keychain. The second command asks for the token,
+so it appears in no command line:
+
+```sh
+claude setup-token
+security add-generic-password -U -a "$USER" -s bulkhead-claude-token -T "" -w
+```
+
+`-T ""` trusts no program, so macOS asks you each time the daemon starts and reads
+it. Choose Allow, not Always Allow. The daemon keeps it in memory; it goes in no
+file, and not in OpenShell's credential store.
+
+**The token is inside the guest during a run**, because Claude Code signs in with it.
+Know what that means:
+
+- A guest that was taken over, by a hostile file in the project for example, can read
+  it. A sealed guest reaches no address to send it to, and Bulkhead refuses a patch
+  or removes text that holds it.
+- It can still get out in a form nobody recognizes, such as base64 in a patch you
+  merge and publish. Read the review.
+- Whoever has the token can use your plan's allowance from any computer until it ends.
+  Bulkhead's limits and log do not reach that use.
+- It cannot read your Claude chats or connectors.
+
+To revoke it, open claude.ai, Settings, Account, "Where you're logged in", and log out
+that entry; if it is not there, remove it under Settings, Claude Code. Logging out of
+all devices ends these tokens too. Then check that the old token fails before you
+trust that it is gone, and delete the Keychain item.
+
+With an API key instead, no real credential enters the guest:
+`bulkhead daemon -pay key` reads the key from standard input.
+
 ## What goes in, and what comes out
 
 **In:** a fresh clone of the project at one commit, with that commit's history.
@@ -69,11 +170,12 @@ and checks each result against the ID the patch gives. It refuses a patch that
 - adds or changes a submodule
 - changes which filters, diff drivers or merge drivers `.gitattributes` names
 - has names a Mac cannot tell apart
+- holds the run's token or the plan's
 
 | Command | Does |
 | --- | --- |
-| `bulkhead review -state FOLDER RUN` | shows the patch; hooks, CI, scripts, build files, Git settings and links come first |
-| `bulkhead land -state FOLDER RUN` | puts it on the new branch `bulkhead/RUN`, one commit after the one the run started from |
+| `bulkhead review RUN` | shows the patch; hooks, CI, scripts, build files, Git settings and links come first |
+| `bulkhead land RUN` | puts it on the new branch `bulkhead/RUN`, one commit after the one the run started from |
 
 Until `land`, nothing of a run is in the project. `land` changes no working copy
 and runs no hook; merging the branch is up to you. **Code you merge runs like any
@@ -86,11 +188,6 @@ Claude Code and the model. Every engine uses the same one. OpenShell's own reque
 filter is not enough, because it never sees credential headers and cannot send
 Bulkhead's refusal.
 
-```sh
-bulkhead daemon -engine NAME -state FOLDER -pay plan   # the credential comes on standard input
-bulkhead verify-log -state FOLDER
-```
-
 **It refuses by default.** Only `POST /v1/messages` passes, for the models in
 `internal/gateway/price.go`, with replies up to 32,000 tokens. The model can itself
 carry data out, so the gateway also refuses tools that run on Anthropic's side, MCP
@@ -101,7 +198,9 @@ the first four, one by one. Text for the model may hold addresses.
 **It knows each run by a secret token**, which it strips. Tokens are kept in memory
 only, so after a restart every old one is refused.
 
-| A guest needs | With a plan login | With an API key |
+Bulkhead sets these in the guest:
+
+| Variable | With a plan login | With an API key |
 | --- | --- | --- |
 | `ANTHROPIC_BASE_URL` | the gateway | the gateway |
 | `ANTHROPIC_CUSTOM_HEADERS` | `x-bulkhead-run: <run token>` | the same |
@@ -118,8 +217,8 @@ can cost; afterwards it charges what the model reported. Requests in parallel co
 together. Near a limit, and for a request with a PDF, it asks Anthropic's free token
 counter for the exact size, which adds one round trip. Near a limit it also shortens
 the reply, to no less than 4,096 tokens. Then it answers 429 with
-`x-should-retry: false`, which ends Claude Code at once. A run's clock stands still
-while the run is stopped, so it can go on later.
+`x-should-retry: false`, which ends Claude Code at once. The run is then over: what it
+did until then comes back as its patch, and its guest is deleted.
 
 A request that fails for another reason, such as no connection to the model, gets a
 502 that Claude Code may retry. A run may have 12 requests open at once.
@@ -139,7 +238,7 @@ What the limit does not promise:
 **It logs every request and reply** under the state folder, with credentials and run
 tokens removed. Each line holds the hash of the line before, so a changed, moved or
 missing line shows. Lines cut from the end show only against a copy of the last hash,
-which `verify-log` prints. The log survives the program being killed, but its last
+which `bulkhead verify-log` prints. The log survives the program being killed, but its last
 lines may not survive a power cut. A request that was open then is charged in full.
 Credentials are also removed from names a guest chose, such as a model's or a
 field's. One that a guest writes in another form, such as base64, is not recognized.
@@ -150,15 +249,21 @@ field's. One that a guest writes in another form, such as base64, is not recogni
 | --- | --- |
 | `cmd/bulkhead` | the program, and the one list of engines |
 | `internal/cli` | the command line |
-| `internal/daemon` | the long-running half |
+| `internal/daemon` | the long-running half, and the socket the command line uses |
+| `internal/run` | one run from start to end: the wall check, Claude Code, the clean-up |
+| `internal/image` | the guest image |
+| `internal/tools` | a project's own tools |
 | `internal/engine` | the engine interface and the rules every engine keeps |
 | `internal/engine/enginetest` | the checks every engine must pass |
 | `internal/engine/standin` | an engine with no VM, for tests |
-| `internal/engine/openshell` | the pinned version and its checksums; the engine comes later |
+| `internal/engine/openshell` | the OpenShell engine, its pinned version and checksums |
+| `internal/public` | which addresses are on the public internet |
+| `internal/fetch` | downloads that are pinned by their SHA-256 |
 | `internal/ledger` | the run records, in SQLite |
 | `internal/workspace` | the clone that goes in, the patch that comes out, review and land |
 | `internal/gateway` | the model gateway: checks, prices, limits and log |
 | `internal/gateway/modeltest` | a stand-in model, for tests and the VM checks |
+| `internal/workspace/workspacetest` | Git for tests, and for a stand-in guest |
 | `internal/policy`, `broker` | what each will do; no code yet |
 | `vmcheck` | checks on real VMs, run by hand |
 

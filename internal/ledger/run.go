@@ -29,6 +29,10 @@ type Run struct {
 
 	Limits Limits `json:"limits"`
 	Spent  Spent  `json:"spent"`
+	// Result is what Claude Code said last.
+	Result string `json:"result,omitempty"`
+	// Problem says why the run did not end as it should, and is empty if it did.
+	Problem string `json:"problem,omitempty"`
 	// Proof is what the patch still needs before it may land.
 	Proof []Proof `json:"proof,omitempty"`
 }
@@ -41,12 +45,14 @@ const (
 	Running State = "running"
 	// Waiting means the guest waits for the owner's answer.
 	Waiting State = "waiting"
-	// Stopped means the run reached a limit or the owner stopped it. Its guest is
-	// shut down and kept, so the run can go on.
+	// Stopped means the run reached a limit, so the gateway takes none of its
+	// requests. It turns into Done once its patch is out and its guest is deleted,
+	// or into Interrupted if the daemon ends before that.
 	Stopped State = "stopped"
 	// Interrupted means the daemon or the guest crashed. The run cannot go on.
 	Interrupted State = "interrupted"
-	// Done means the run ended by itself and its guest is gone.
+	// Done means the run is over and its guest is gone. Problem says whether it
+	// reached its goal or was cut short; a patch may be there either way.
 	Done State = "done"
 	// Landed means the owner applied the run's patch.
 	Landed State = "landed"
@@ -56,7 +62,7 @@ const (
 var next = map[State][]State{
 	Running: {Waiting, Stopped, Interrupted, Done},
 	Waiting: {Running, Stopped, Interrupted},
-	Stopped: {Running, Interrupted},
+	Stopped: {Running, Interrupted, Done},
 	Done:    {Landed},
 }
 

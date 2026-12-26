@@ -16,7 +16,8 @@ import (
 // engines is the only place that names the engines Bulkhead has. Everything
 // else picks one by its name here, so adding an engine is one line.
 var engines = engine.Set{
-	"stand-in": standin.Open,
+	"openshell": openshell.Open,
+	"stand-in":  standin.Open,
 }
 
 func main() {

@@ -58,10 +58,20 @@ var (
 // An engine also refuses an allowed host whenever its name resolves to the Mac
 // or to any other private address. Validate cannot: it sees names, and any name
 // can be made to point at the Mac.
+//
+// Nothing of the owner is in a guest but what CopyIn and Exec bring: an engine
+// mounts no folder of the Mac, passes on no SSH agent and makes no account for
+// the owner. Apple's container machine mode does all of these, so no engine may
+// use it.
 type Engine interface {
 	// HostName is the name a guest uses to reach the Mac. The engine may answer
 	// to others too; Network.Validate refuses those.
 	HostName() string
+
+	// HasInterface reports whether guests get a network interface of their own.
+	// If the Mac then forwards traffic between its networks, a guest can get
+	// around its limits, so the caller ends every guest when forwarding is on.
+	HasInterface() bool
 
 	// Create makes a guest and starts it, with its network limits already in
 	// force. If it fails, no guest is left.
@@ -72,6 +82,11 @@ type Engine interface {
 
 	// Exec runs one command in a running guest and waits for it. A command that
 	// ends with a non-zero status is not an error.
+	//
+	// If ctx ends first, the guest is stopped as by Stop, and Exec then fails with
+	// ctx's error: only that surely ends a command and all it started. Start
+	// brings the guest back with its files. An Exec that could not stop the guest
+	// fails with another error.
 	Exec(ctx context.Context, name string, command Command) (status int, err error)
 
 	// CopyIn puts a file or folder from the Mac at guestPath, which must not
@@ -145,6 +160,23 @@ type Command struct {
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 }
+
+// Head is a writer for what a guest says: it keeps the first Room bytes and drops
+// the rest, so that no guest can fill the Mac's memory. It holds its bytes in a
+// field and not in an embedded buffer, whose ReadFrom and WriteString would let
+// io.Copy go around Write.
+type Head struct {
+	Room int
+	kept []byte
+}
+
+func (h *Head) Write(p []byte) (int, error) {
+	h.kept = append(h.kept, p[:min(len(p), h.Room-len(h.kept))]...)
+	return len(p), nil
+}
+
+// Bytes returns what was kept.
+func (h *Head) Bytes() []byte { return h.kept }
 
 // Input reads all of c's input, so that an engine can refuse too much of it
 // before the command starts.
@@ -224,7 +256,7 @@ type Options struct {
 }
 
 // Factory opens an engine. It fails if the engine cannot run here, or cannot
-// enforce network limits.
+// enforce network limits. Two engines must not be open on the same Options.
 type Factory func(ctx context.Context, options Options) (Engine, error)
 
 // Set is the engines a program has, by name.

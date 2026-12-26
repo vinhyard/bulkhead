@@ -210,6 +210,9 @@ func openGuest(dir string, s state) (*guest, error) {
 // HostName implements engine.Engine.
 func (e *Engine) HostName() string { return HostName }
 
+// HasInterface implements engine.Engine. These guests have no network at all.
+func (e *Engine) HasInterface() bool { return false }
+
 // Create implements engine.Engine.
 func (e *Engine) Create(ctx context.Context, spec engine.Spec) error {
 	if err := spec.Validate(HostName); err != nil {
@@ -282,19 +285,30 @@ func (e *Engine) Exec(ctx context.Context, name string, command engine.Command) 
 	if err != nil {
 		return 0, err
 	}
+	status := e.run(ctx, g, b, program, command)
+	if b.ctx.Err() != nil {
+		return 0, fmt.Errorf("%s was stopped during a command: %w", name, engine.ErrNotRunning)
+	}
+	if ctx.Err() != nil {
+		if err := e.Stop(context.WithoutCancel(ctx), name); err != nil && !errors.Is(err, engine.ErrNotFound) {
+			return 0, fmt.Errorf("stop %s: %w", name, err)
+		}
+		return 0, ctx.Err()
+	}
+	return status, nil
+}
+
+// run runs a program until it returns, and tells it when ctx or the guest ends.
+func (e *Engine) run(ctx context.Context, g *guest, b *boot, program Program, command engine.Command) int {
 	defer b.commands.Done()
 	running, end := context.WithCancel(ctx)
 	defer end()
 	defer context.AfterFunc(b.ctx, end)()
-	status := program(running, &Guest{Files: g.files, network: func() (engine.Network, bool) {
+	return program(running, &Guest{Files: g.files, network: func() (engine.Network, bool) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		return g.state.Network, g.boot == b
 	}}, command)
-	if b.ctx.Err() != nil {
-		return 0, fmt.Errorf("%s was stopped during a command: %w", name, engine.ErrNotRunning)
-	}
-	return status, ctx.Err()
 }
 
 // enter counts one more command in a running guest, until commands.Done.

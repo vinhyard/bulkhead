@@ -1,6 +1,7 @@
 package standin_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -15,7 +16,14 @@ import (
 )
 
 var programs = map[string]standin.Program{
-	"cat": func(_ context.Context, _ *standin.Guest, c engine.Command) int {
+	"cat": func(_ context.Context, g *standin.Guest, c engine.Command) int {
+		if len(c.Args) > 1 {
+			data, err := g.Files.ReadFile(strings.TrimPrefix(c.Args[1], "/"))
+			if err != nil {
+				return 1
+			}
+			c.Stdin = bytes.NewReader(data)
+		}
 		if _, err := io.Copy(c.Stdout, c.Stdin); err != nil {
 			return 1
 		}

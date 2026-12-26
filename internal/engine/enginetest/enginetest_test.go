@@ -40,6 +40,8 @@ func openSecond() engine.Factory {
 
 func (*second) HostName() string { return "mac.second.internal" }
 
+func (*second) HasInterface() bool { return true }
+
 func (s *second) busy() bool {
 	for _, g := range s.guests {
 		if g.off != nil {
@@ -88,7 +90,7 @@ func (s *second) running(name string) (*mapGuest, error) {
 	return g, nil
 }
 
-func (s *second) Exec(_ context.Context, name string, c engine.Command) (int, error) {
+func (s *second) Exec(ctx context.Context, name string, c engine.Command) (int, error) {
 	g, err := s.running(name)
 	if err != nil {
 		return 0, err
@@ -105,8 +107,20 @@ func (s *second) Exec(_ context.Context, name string, c engine.Command) (int, er
 		if _, err := io.WriteString(c.Stdout, g.files[c.Args[2]]); err != nil {
 			return 0, err
 		}
-		<-off
-		return 0, engine.ErrNotRunning
+		select {
+		case <-off:
+			return 0, engine.ErrNotRunning
+		case <-ctx.Done():
+			g.stop()
+			return 0, ctx.Err()
+		}
+	}
+	if len(c.Args) > 1 {
+		text, there := g.files[c.Args[1]]
+		if !there {
+			return 1, nil
+		}
+		input = []byte(text)
 	}
 	if c.Stdout != nil {
 		_, err = c.Stdout.Write(input)
@@ -233,6 +247,36 @@ func (e hidesStop) Exec(ctx context.Context, name string, c engine.Command) (int
 	return status, err
 }
 
+// leavesCommand lets a command go on in the guest whose caller has gone.
+type leavesCommand struct{ engine.Engine }
+
+func (e leavesCommand) Exec(ctx context.Context, name string, c engine.Command) (status int, err error) {
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		status, err = e.Engine.Exec(context.WithoutCancel(ctx), name, c)
+	}()
+	select {
+	case <-ended:
+		return status, err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// mountsTheMac has the Mac's files in its guests, at the paths they have there.
+type mountsTheMac struct{ engine.Engine }
+
+func (e mountsTheMac) Exec(ctx context.Context, name string, c engine.Command) (int, error) {
+	if c.Args[0] == "cat" && len(c.Args) > 1 {
+		if data, err := os.ReadFile(c.Args[1]); err == nil {
+			_, err = c.Stdout.Write(data)
+			return 0, err
+		}
+	}
+	return e.Engine.Exec(ctx, name, c)
+}
+
 type losesFiles struct{ engine.Engine }
 
 func (e losesFiles) Stop(ctx context.Context, name string) error {
@@ -271,6 +315,8 @@ func TestCheckNamesTheRuleAnEngineBreaks(t *testing.T) {
 		{func(e engine.Engine) engine.Engine { return cutsInput{e, 4 << 20} }, "4 MiB and one byte of input"},
 		{func(e engine.Engine) engine.Engine { return cutsInput{e, 4<<20 - 1} }, "cat exactly 4 MiB"},
 		{func(e engine.Engine) engine.Engine { return hidesStop{e} }, "a command running during stop"},
+		{func(e engine.Engine) engine.Engine { return leavesCommand{e} }, "run a command after one was cut off by its context"},
+		{func(e engine.Engine) engine.Engine { return mountsTheMac{e} }, "read a file of the Mac by its path there"},
 		{func(e engine.Engine) engine.Engine { return losesFiles{e} }, "after stop and start"},
 		{func(e engine.Engine) engine.Engine { return opensTheMac{e} }, "allow {Host:mac.second.internal Port:22"},
 		{func(e engine.Engine) engine.Engine { return runsTwo{e} }, "create a second guest beside a running one"},

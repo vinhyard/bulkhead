@@ -345,7 +345,7 @@ class Check:
 
     def daemon(self, plan):
         folder = self.shell.dir + "/daemon"
-        daemon = subprocess.Popen([self.bin + "/bulkhead", "daemon", "-engine", "stand-in", "-state", folder, "-pay", "plan",
+        daemon = subprocess.Popen([self.bin + "/bulkhead", "daemon", "-engine", "stand-in", "-state", folder, "-pay", "plan", "-stdin",
                                    "-port", str(GATE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             daemon.stdin.write(plan + "\n")
