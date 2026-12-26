@@ -1,6 +1,7 @@
 package daemon_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -14,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vinhyard/bulkhead/internal/cli"
+	"github.com/vinhyard/bulkhead/internal/engine"
+	"github.com/vinhyard/bulkhead/internal/engine/standin"
 	"github.com/vinhyard/bulkhead/internal/ledger"
 	"github.com/vinhyard/bulkhead/internal/workspace/workspacetest"
 )
@@ -257,6 +261,74 @@ func TestARunThatCannotGoOnStaysStopped(t *testing.T) {
 	s.over(ledger.Done)
 }
 
+// Bug: once Claude Code had ended, a guest whose Git never returned held the only
+// place for a guest, and no kill or interrupt could end it.
+func TestAPatchThatNeverComesEndsNoRunLate(t *testing.T) {
+	s := newSite(t)
+	s.taking = 50 * time.Millisecond
+	s.git = func(ctx context.Context, _ *standin.Guest, _ engine.Command) int {
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second): // so that the bug fails this test alone
+		}
+		return 1
+	}
+	s.start()
+	id := s.stopped()
+	if run := s.kept(id); run.Problem != "this run reached its limit of 1 steps; there is no patch: it took over 50ms to take out" || len(run.Proof) > 0 {
+		t.Errorf("the run stopped with the problem %q and needs %v", run.Problem, run.Proof)
+	}
+	// One that ended by itself has no use for its guest.
+	s.work = func(_ context.Context, a agent) int { return a.ends("Done.") }
+	s.refused("there is no patch: it took over 50ms to take out", "resume", "-steps", "5", id)
+	s.over(ledger.Done)
+}
+
+// Bug: kill said that the guest was gone, or could go on, when it could not be put
+// away.
+func TestKillTellsOfAGuestThatStays(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		steps string
+	}{{"killed at work", "9"}, {"at its limit", "1"}} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newSite(t)
+			s.stuck.Store(true)
+			working := make(chan struct{})
+			s.work = func(ctx context.Context, a agent) int {
+				a.asks(t)
+				if c.steps == "1" {
+					a.asks(t)
+				}
+				close(working)
+				if c.steps != "1" {
+					<-ctx.Done()
+				}
+				return 1
+			}
+			s.start()
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				s.bulkhead(t.Context(), "run", "-steps", c.steps, s.project, "Fix it")
+			}()
+			<-working
+			id := s.records()[0].ID
+			stays := "the guest of run " + id + " is still there"
+			s.refused(stays, "kill", id)
+			<-ended
+			s.refused(stays, "kill", id)
+			if c.steps == "1" {
+				s.refused(stays, "resume", "-steps", "9", id)
+			}
+			s.stop()
+			s.stuck.Store(false)
+			s.start()
+			s.over(ledger.Interrupted)
+		})
+	}
+}
+
 // TestVictim is no test: it is the daemon that TestAKilledDaemon kills.
 func TestVictim(t *testing.T) {
 	state, project := os.Getenv("BULKHEAD_VICTIM_STATE"), os.Getenv("BULKHEAD_VICTIM_PROJECT")
@@ -413,6 +485,16 @@ func TestAFailedCIStartsARunThatFixesIt(t *testing.T) {
 		t.Error("a failed check in Studio started a run")
 	}
 	s.refused("the output of the failed check is missing", "proof", first, "ci", "failed")
+
+	// Bug: without redirected input the command waited, and no interrupt ended it.
+	terminal, typing := io.Pipe()
+	time.AfterFunc(10*time.Second, func() { typing.Close() }) // so that the bug fails this test alone
+	ctx, interrupt := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer interrupt()
+	var said bytes.Buffer
+	if status := cli.Run(ctx, []string{"proof", "-state", s.state, first, "ci", "failed"}, nil, "", terminal, &said, &said); status != 1 || !strings.Contains(said.String(), "context deadline exceeded") {
+		t.Errorf("an interrupted proof ended with status %d and printed %q", status, said.String())
+	}
 
 	var goals []string
 	s.work = func(_ context.Context, a agent) int {

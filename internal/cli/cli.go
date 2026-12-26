@@ -316,27 +316,45 @@ func review(ctx context.Context, records *ledger.Ledger, state, id string, stdou
 	return err
 }
 
-// firstLine reads one line, unless ctx ends first: somebody may start the
-// daemon at a terminal and interrupt it there.
 func firstLine(ctx context.Context, from io.Reader) (string, error) {
-	type read struct {
-		line string
-		err  error
-	}
-	done := make(chan read, 1)
-	go func() {
+	return reading(ctx, func() (string, error) {
 		line, err := bufio.NewReader(from).ReadString('\n')
 		if err == io.EOF {
 			err = nil
 		}
-		done <- read{strings.TrimSpace(line), err}
+		return strings.TrimSpace(line), err
+	})
+}
+
+// reading does read, which waits for standard input, unless ctx ends first:
+// somebody may start the command at a terminal and interrupt it there, and a read
+// from a terminal does not end by itself.
+func reading[T any](ctx context.Context, read func() (T, error)) (T, error) {
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := read()
+		done <- result{value, err}
 	}()
 	select {
 	case r := <-done:
-		return r.line, r.err
+		return r.value, r.err
 	case <-ctx.Done():
-		return "", ctx.Err()
+		var none T
+		return none, ctx.Err()
 	}
+}
+
+func isTerminal(stream any) bool {
+	file, ok := stream.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 func verifyLog(args []string, stdout, stderr io.Writer) int {

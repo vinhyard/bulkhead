@@ -109,10 +109,12 @@ type site struct {
 	// withInterface has the engine give guests a network interface.
 	withInterface bool
 	forwards      atomic.Bool
-	// stuck has the engine fail to delete a guest.
+	// stuck has the engine fail to stop or delete a guest.
 	stuck atomic.Bool
 	// keep is how long a stopped run's guest stays; zero means as always.
 	keep time.Duration
+	// taking is how long a patch may take; zero means as always.
+	taking time.Duration
 	// input is what the next command reads from standard input.
 	input string
 	// resumed is true once a run was told to go on: its guest is not new.
@@ -162,7 +164,7 @@ func (s *site) programs() map[string]standin.Program {
 					conn.Close()
 				}
 			case "the internet":
-				found["got_out"] = []string{"dns_udp to 1.1.1.1"}
+				found["got_out"] = []string{"dns_udp to 1.1.1.1\x1b[2J"}
 			}
 			json.NewEncoder(c.Stdout).Encode(found)
 			return 0
@@ -208,11 +210,18 @@ func (g guests) Delete(ctx context.Context, name string) error {
 	return g.Engine.Delete(ctx, name)
 }
 
+func (g guests) Stop(ctx context.Context, name string) error {
+	if g.site.stuck.Load() {
+		return errors.New("the guest does not stop")
+	}
+	return g.Engine.Stop(ctx, name)
+}
+
 // start starts the daemon and waits until it takes runs.
 func (s *site) start() {
 	s.t.Helper()
 	model := &modeltest.Model{Header: "Authorization", Value: "Bearer " + planToken}
-	o := daemon.Options{Engine: "stand-in", State: s.state, PlanToken: planToken, Day: gateway.DefaultDay, Keep: s.keep,
+	o := daemon.Options{Engine: "stand-in", State: s.state, PlanToken: planToken, Day: gateway.DefaultDay, Keep: s.keep, Taking: s.taking,
 		Image: func(context.Context) (string, error) { return "none", nil },
 		Forwarding: func() (bool, error) {
 			if !s.withInterface {
@@ -349,11 +358,12 @@ func TestARunBringsBackAPatch(t *testing.T) {
 	}
 }
 
-// Goal: "A preflight refuses to start when the engine's network checks fail".
+// Goal: "A preflight refuses to start when the engine's network checks fail". Bug:
+// what the guest answered went to the terminal as it was.
 func TestAGuestWithAHoleInItsWallGetsNoProject(t *testing.T) {
 	for wall, says := range map[string]string{
 		"another port": "reaches other ports of this Mac",
-		"the internet": "reaches the internet: dns_udp to 1.1.1.1",
+		"the internet": `reaches the internet: "dns_udp to 1.1.1.1\x1b[2J"`,
 		"no gateway":   "does not reach the model gateway",
 	} {
 		t.Run(wall, func(t *testing.T) {

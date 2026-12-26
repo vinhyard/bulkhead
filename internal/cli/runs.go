@@ -281,12 +281,7 @@ func history(state, id string) ([]logged, error) {
 // a pipe it writes that once.
 func top(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return runCommand("top", args, stderr, "nothing but -state", 0, nil, func(state string, _ []string) error {
-		file, ok := stdout.(*os.File)
-		terminal := false
-		if ok {
-			info, err := file.Stat()
-			terminal = err == nil && info.Mode()&os.ModeCharDevice != 0
-		}
+		terminal := isTerminal(stdout)
 		for {
 			var screen bytes.Buffer
 			if err := overview(ctx, state, &screen); err != nil {

@@ -211,6 +211,8 @@ and checks each result against the ID the patch gives. It refuses a patch that
 - has names a Mac cannot tell apart
 - holds the run's token or the plan's
 
+A patch that takes over five minutes to bring out and check is given up.
+
 | Command | Does |
 | --- | --- |
 | `bulkhead proof RUN` | says what the patch still needs, and puts it on the branch `bulkhead-proof/RUN` for those checks |

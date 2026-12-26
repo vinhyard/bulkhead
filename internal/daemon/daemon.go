@@ -46,10 +46,11 @@ type Options struct {
 
 	// Upstream is the model's address.
 	Upstream string
-	// Image, Forwarding and Keep are as in run.Runner.
+	// Image, Forwarding, Keep and Taking are as in run.Runner.
 	Image      func(context.Context) (string, error)
 	Forwarding func() (bool, error)
 	Keep       time.Duration
+	Taking     time.Duration
 }
 
 // GatewayLog is where a daemon with this state folder keeps the gateway's log.
@@ -104,9 +105,12 @@ func Run(ctx context.Context, engines engine.Set, o Options, out io.Writer) (err
 	}()
 
 	runner := &run.Runner{Engine: guests, Name: o.Engine, Records: records, Gateway: model,
-		Port: port.Addr().(*net.TCPAddr).Port, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Image: o.Image, Forwarding: o.Forwarding}
+		Port: port.Addr().(*net.TCPAddr).Port, PlanToken: o.PlanToken, State: state, Keep: o.Keep, Taking: o.Taking, Image: o.Image, Forwarding: o.Forwarding}
 	if runner.Keep == 0 {
 		runner.Keep = run.Kept
+	}
+	if runner.Taking == 0 {
+		runner.Taking = run.Taking
 	}
 	if runner.Image == nil {
 		runner.Image = func(ctx context.Context) (string, error) {

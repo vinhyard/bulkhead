@@ -176,6 +176,7 @@ func (c *checker) stopAndStart() {
 	_, err = c.engine.Exec(c.ctx, c.spec.Name, engine.Command{Args: []string{"cat"}})
 	c.want("run a command in a stopped guest", err, engine.ErrNotRunning)
 
+	c.want("change a stopped guest's limits", c.engine.SetNetwork(c.ctx, c.spec.Name, docs), nil)
 	c.want("create a second guest beside a stopped one", c.engine.Create(c.ctx, c.other), nil)
 	c.want("start a guest beside a running one", c.engine.Start(c.ctx, c.spec.Name), engine.ErrBusy)
 	c.want("delete a running guest", c.engine.Delete(c.ctx, c.other.Name), nil)
@@ -232,8 +233,9 @@ func (c *checker) endsCommand(what string, want error, end func(cancel func()) e
 	}
 }
 
+var docs = engine.Network{Allow: []engine.Endpoint{{Host: "docs.example.com", Port: 443, Access: engine.ReadOnly}}}
+
 func (c *checker) network() {
-	docs := engine.Network{Allow: []engine.Endpoint{{Host: "docs.example.com", Port: 443, Access: engine.ReadOnly}}}
 	c.want("change a running guest's limits", c.engine.SetNetwork(c.ctx, c.spec.Name, docs), nil)
 	for _, bad := range []engine.Endpoint{
 		{Host: "1.1.1.1", Port: 443, Access: engine.Full},

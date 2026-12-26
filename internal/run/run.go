@@ -37,6 +37,9 @@ const (
 // Kept is how long the guest of a stopped run stays.
 const Kept = 24 * time.Hour
 
+// Taking is how long it may take to bring a patch out of its guest and to check it.
+const Taking = 5 * time.Minute
+
 // Runner runs goals, one at a time.
 type Runner struct {
 	Engine engine.Engine
@@ -53,6 +56,8 @@ type Runner struct {
 	State string
 	// Keep is how long the guest of a stopped run stays.
 	Keep time.Duration
+	// Taking is how long a patch may take. After that the run has none.
+	Taking time.Duration
 	// Image returns the image for guests, and makes it first if needed.
 	Image func(context.Context) (string, error)
 	// Forwarding reports whether the Mac passes traffic between its networks.
@@ -299,6 +304,8 @@ func (r *Runner) mayResume(run ledger.Run, now time.Time) error {
 		return fmt.Errorf("run %s is %s, and only a run that is %s can go on", run.ID, run.State, ledger.Stopped)
 	case run.Engine != r.Name:
 		return fmt.Errorf("the guest of run %s is one of the engine %s", run.ID, run.Engine)
+	case unsettled(run):
+		return stays(run.ID)
 	case !now.Before(run.Kept):
 		return fmt.Errorf("run %s was stopped too long ago, and its guest is gone", run.ID)
 	}
@@ -344,9 +351,16 @@ func (r *Runner) Kill(ctx context.Context, id string) (ledger.Run, error) {
 		case <-ctx.Done():
 			return ledger.Run{}, ctx.Err()
 		}
-		return r.Records.Get(ctx, id)
+		run, err := r.Records.Get(ctx, id)
+		if err == nil && unsettled(run) {
+			err = stays(id)
+		}
+		return run, err
 	}
 	err := r.Records.Update(ctx, id, func(run *ledger.Run) error {
+		if unsettled(*run) {
+			return stays(id)
+		}
 		if run.State != ledger.Stopped {
 			return fmt.Errorf("run %s is %s, so there is nothing to stop", id, run.State)
 		}
@@ -361,6 +375,16 @@ func (r *Runner) Kill(ctx context.Context, id string) (ledger.Run, error) {
 		return ledger.Run{}, err
 	}
 	return r.expire(ctx, id)
+}
+
+// unsettled reports whether a run's record lacks its end. Such a run is either at
+// work, or its guest could not be put away and waits for the next daemon.
+func unsettled(run ledger.Run) bool {
+	return run.State == ledger.Running || run.State == ledger.Waiting || run.State == ledger.Stopped && run.Kept.IsZero()
+}
+
+func stays(id string) error {
+	return fmt.Errorf("the guest of run %s is still there, and is deleted when the daemon starts again", id)
 }
 
 // expire deletes the guest of a stopped run whose time is over. Its patch stays.
@@ -472,8 +496,7 @@ func (r *Runner) Recover(ctx context.Context) error {
 	}
 	var errs []error
 	for _, record := range records {
-		cut := record.State == ledger.Running || record.State == ledger.Waiting || record.State == ledger.Stopped && record.Kept.IsZero()
-		if record.Engine != r.Name || !cut {
+		if record.Engine != r.Name || !unsettled(record) {
 			continue
 		}
 		if err := r.Engine.Delete(ctx, record.Guest); err != nil {

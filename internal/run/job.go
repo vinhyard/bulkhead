@@ -94,8 +94,6 @@ func (j *job) wake(ctx context.Context) error {
 	if err := j.Engine.Start(ctx, guest); err != nil {
 		return err
 	}
-	// The guest may lie by now, but the Mac still sees for itself whether one of
-	// its other ports is reached.
 	return checkWall(ctx, j.Engine, guest, j.Port)
 }
 
@@ -112,9 +110,15 @@ func (j *job) finishGoal(ctx context.Context) (ending, error) {
 		j.say(ended.problem)
 	}
 	j.say("checking the patch")
-	if err := workspace.Collect(ctx, j.Engine, j.State, j.record, projectFolder, j.secrets()...); err != nil {
+	// The guest's Git may never return, and the owner's stop no longer counts here.
+	taking, end := context.WithTimeout(ctx, j.Taking)
+	defer end()
+	if err := workspace.Collect(taking, j.Engine, j.State, j.record, projectFolder, j.secrets()...); err != nil {
 		if ctx.Err() != nil || errors.Is(err, engine.ErrNotRunning) {
 			return ending{}, err
+		}
+		if taking.Err() != nil {
+			err = fmt.Errorf("it took over %s to take out", j.Taking)
 		}
 		ended.proof = nil
 		ended.problem = strings.TrimPrefix(ended.problem+"; there is no patch: "+first(j.clean(err.Error()), shown), "; ")

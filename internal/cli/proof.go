@@ -49,7 +49,7 @@ func proof(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		}
 		if kind == ledger.CI && came == "failed" {
 			// Before anything is taken down: without the output nobody could repair it.
-			fix, err = repair(ctx, records, state, id, stdin)
+			fix, err = repair(ctx, records, state, id, stdin, stderr)
 			if err != nil {
 				return err
 			}
@@ -126,7 +126,7 @@ func takeDown(ctx context.Context, records *ledger.Ledger, id string, kind ledge
 
 // repair is the request for a run that repairs a failed CI. It puts the failed
 // patch on its branch, since that is where the new guest starts.
-func repair(ctx context.Context, records *ledger.Ledger, state, id string, output io.Reader) (*run.Request, error) {
+func repair(ctx context.Context, records *ledger.Ledger, state, id string, output io.Reader, stderr io.Writer) (*run.Request, error) {
 	failed, err := records.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -144,6 +144,9 @@ func repair(ctx context.Context, records *ledger.Ledger, state, id string, outpu
 	if err != nil {
 		return nil, err
 	}
-	fix, err := run.Fix(failed, first, commit, output)
+	if isTerminal(output) {
+		fmt.Fprintln(stderr, "paste the output of the failed check, then press Return and Control-D")
+	}
+	fix, err := reading(ctx, func() (run.Request, error) { return run.Fix(failed, first, commit, output) })
 	return &fix, err
 }
