@@ -173,12 +173,14 @@ measure it as `vmcheck` measures OpenShell's.
 
 ## Checks
 
-The project has no hosted checks. People run these by hand:
+GitHub runs `scripts/check.sh` on Linux and on a Mac, for every pull request and
+for `main`. A pull request from somebody outside the project waits until the owner
+lets it run.
 
 | Check | Where |
 | --- | --- |
-| `scripts/check.sh`: format, modules, build and vet | anywhere |
-| The tests, also in `scripts/check.sh` | anywhere but a Mac |
-| [VM checks](vmcheck/README.md) | the owner's Mac |
+| `scripts/check.sh`: format, modules, build and vet | GitHub, or by hand anywhere |
+| The tests, also in `scripts/check.sh` | GitHub, or by hand on Linux |
+| [VM checks](vmcheck/README.md) | by hand, on the owner's Mac |
 
-On a Mac `scripts/check.sh` leaves the tests out and says so.
+On a person's Mac `scripts/check.sh` leaves the tests out and says so.

@@ -1,9 +1,9 @@
 # VM checks
 
 These measure the pinned OpenShell, and Bulkhead's gateway behind it, on a real Mac
-with real VMs. **Run them by hand**: hosted Macs cannot start a VM, and `run.py`
-refuses to start when `CI` is set. Unlike the project's tests, they may run on the
-owner's Mac.
+with real VMs. **Run them by hand**: GitHub's hosted checks run the project's tests
+but not these, because hosted Macs cannot start a VM. `run.py` refuses to start when
+`CI` is set. Unlike the project's tests, these may run on the owner's Mac.
 
 ```sh
 brew install e2fsprogs go     # OpenShell needs mke2fs; check 6 builds Bulkhead

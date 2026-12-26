@@ -1,6 +1,7 @@
 #!/bin/sh
-# Checks the whole module. On a Mac it leaves the tests out: a Mac is somebody's
-# own computer, where this project's rules allow none.
+# Checks the whole module. On a person's Mac it leaves the tests out, because this
+# project's rules allow none there. CI alone does not count as a hosted Mac: people
+# set it by hand, and a Mac of the owner's could be a runner too.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -16,10 +17,12 @@ go mod verify
 mkdir -p dist
 go build -o dist/bulkhead ./cmd/bulkhead
 go vet ./...
-if [ "$(uname)" = Darwin ]; then
-	echo "== tests NOT run: this is a Mac (see AGENTS.md)"
+if [ "$(uname)" = Darwin ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+	echo "== tests NOT run: this is a person's Mac (see AGENTS.md)"
 else
 	go test -race -v ./...
+	# The race detector leaves out the test of the time the gateway adds.
+	go test -v ./internal/gateway
 fi
 
 echo "== the built program"

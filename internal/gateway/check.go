@@ -531,6 +531,14 @@ func compact(v jsontext.Value) jsontext.Value {
 	return v
 }
 
+func canonical(v jsontext.Value) jsontext.Value {
+	v = slices.Clone(v)
+	if v.Canonicalize() != nil {
+		return nil
+	}
+	return v
+}
+
 func encode(o object) jsontext.Value {
 	b, err := json.Marshal(o)
 	if err != nil {
@@ -603,11 +611,12 @@ func (p *prefix) start(top object, beta string) {
 	}
 	h.Sum(p.sum[:0])
 	management := top["context_management"]
-	p.unsure = !isNull(management) && !bytes.Equal(compact(management), []byte(keepsAll))
+	p.unsure = !isNull(management) && !bytes.Equal(canonical(management), []byte(keepsAll))
 }
 
-// keepsAll is the one context edit that removes nothing.
-const keepsAll = `{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}`
+// keepsAll is the one context edit that removes nothing, in canonical form: a
+// client may send the names in any order.
+const keepsAll = `{"edits":[{"keep":"all","type":"clear_thinking_20251015"}]}`
 
 func (p *prefix) add(role string, b object, mark jsontext.Value, tokens int64) {
 	h := sha256.New()
