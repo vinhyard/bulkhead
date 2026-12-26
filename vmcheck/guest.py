@@ -13,7 +13,7 @@ import tempfile
 import time
 
 import image
-from mac import mac_address, other_ports, processes, say, until
+from mac import listening, mac_address, other_ports, processes, say, until
 from policy import GATE
 
 # Two small public programs: one to download as it is, one in an archive.
@@ -21,6 +21,7 @@ TOOLS = [{"name": "jq", "url": "https://github.com/jqlang/jq/releases/download/j
           "sha256": "4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5"},
          {"name": "ninja", "url": "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux-aarch64.zip",
           "sha256": "5c25c6570b0155e95fce5918cb95f1ad9870df5768653afe128db822301a05a1", "bin": ["ninja"]}]
+LISTENER = 18084  # privatePort of guestcheck
 SEARCH = "python3 /opt/vmcheck/guest_search.py search.json > found.json"
 # The image alone has more files than this that a job can read.
 ENOUGH = 20000
@@ -187,6 +188,8 @@ class Check:
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         got = {(a["Policy"], a["Asked"]): a for a in map(json.loads, done.stdout.splitlines())}
         self.note(private=list(got.values()), stderr=done.stderr)
+        if listening(LISTENER):
+            raise RuntimeError("guestcheck left its listener on port %d" % LISTENER)
 
         def status(policy, asked):
             return got.get((policy, asked), {"Status": -1})["Status"]

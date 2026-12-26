@@ -10,6 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/vinhyard/bulkhead/internal/engine"
 	"github.com/vinhyard/bulkhead/internal/engine/openshell"
@@ -64,11 +67,7 @@ func private(ctx context.Context, state, image, mac string) (err error) {
 	}
 	// The Mac's firewall may hold back a listener of this program, but lets the
 	// system's own through.
-	stop, err := listen(ctx, mac)
-	if err != nil {
-		return err
-	}
-	defer stop()
+	defer listen(ctx, mac)()
 
 	out := json.NewEncoder(os.Stdout)
 	ask := func(policy, host string, port int, asked string) error {
@@ -106,16 +105,23 @@ func private(ctx context.Context, state, image, mac string) (err error) {
 }
 
 // listen answers REACHED on the given address and on the Mac's own, once each
-// time somebody connects.
-func listen(ctx context.Context, address string) (stop func(), err error) {
+// time somebody connects. stop returns when nothing listens any more.
+func listen(ctx context.Context, address string) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
+	var both sync.WaitGroup
 	for _, at := range []string{address, "127.0.0.1"} {
-		c := exec.CommandContext(ctx, "/bin/sh", "-c", `while :; do printf 'HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nREACHED' |
-			/usr/bin/nc -l "$0" "$1" >/dev/null || sleep 1; done`, at, strconv.Itoa(privatePort))
-		if err := c.Start(); err != nil {
-			cancel()
-			return nil, err
-		}
+		both.Go(func() {
+			for ctx.Err() == nil {
+				c := exec.CommandContext(ctx, "/usr/bin/nc", "-l", at, strconv.Itoa(privatePort))
+				c.Stdin = strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nREACHED")
+				if c.Run() != nil {
+					select {
+					case <-ctx.Done():
+					case <-time.After(time.Second):
+					}
+				}
+			}
+		})
 	}
-	return cancel, nil
+	return func() { cancel(); both.Wait() }
 }

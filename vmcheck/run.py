@@ -311,7 +311,7 @@ def refuse():
         return "OpenShell needs mke2fs; install it with: brew install e2fsprogs"
     if not shutil.which("go"):
         return "the gateway check builds Bulkhead; install Go with: brew install go"
-    busy = [p for p in (GATEWAY, MODEL, LOOPBACK, EVERYWHERE, GATE) if listening(p)]
+    busy = [p for p in (GATEWAY, MODEL, LOOPBACK, EVERYWHERE, GATE, guest.LISTENER) if listening(p)]
     if busy:
         return "port %d is in use; is another check running?" % busy[0]
     return None
