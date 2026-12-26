@@ -191,7 +191,7 @@ func (s *site) programs() map[string]standin.Program {
 		"/bin/sh": func(ctx context.Context, g *standin.Guest, c engine.Command) int {
 			stdin, err := io.ReadAll(c.Stdin)
 			parts := strings.SplitN(string(stdin), "\n", 3)
-			if err != nil || len(c.Args) != 10 || len(parts) != 3 {
+			if err != nil || len(c.Args) != 11 || len(parts) != 3 {
 				s.t.Errorf("unexpected command %q, input error %v", c.Args, err)
 				return 1
 			}
