@@ -59,7 +59,8 @@ func (s shell) open(ctx context.Context, guest string, endpoints ...endpoint) er
 	return nil
 }
 
-// spoil breaks an engine in the named way; see guest.py for what each is for.
+// spoil breaks an engine in the named way; see guest.py and life.py for what
+// each is for.
 func spoil(e engine.Engine, dir, how string) (engine.Engine, error) {
 	switch how {
 	case "nothing":
@@ -116,11 +117,12 @@ func lie(dir, question, word, other string) error {
 // unsaved has OpenShell stop a guest without saving its files: the program that
 // would tell the guest to does nothing and dies during the stop, and OpenShell
 // ends the VM all the same. If it were gone before, OpenShell would refuse to stop.
+// The stop fails when there is no such program: then nothing would be forced.
 func unsaved(dir string) error {
 	signal := func(name string) string {
 		return fmt.Sprintf("/usr/bin/pkill -%s -f '%s/os/.*/openshell-supervisor'", name, dir)
 	}
-	return instead(dir, "sandbox stop", signal("STOP")+"; { sleep 1; "+signal("KILL")+"; } >/dev/null 2>&1 &")
+	return instead(dir, "sandbox stop", signal("STOP")+" || exit 1\n{ sleep 1; "+signal("KILL")+"; } >/dev/null 2>&1 &")
 }
 
 // instead has the openshell program run a line of shell first when it is called
