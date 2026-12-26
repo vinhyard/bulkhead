@@ -68,6 +68,7 @@ class Life(guest.Check):
         self.machine()
         self.proof()
         self.stop()
+        self.unsaved()
         self.expiry()
         self.day()
 
@@ -182,6 +183,19 @@ class Life(guest.Check):
             landed.append(self.show("land", second["id"])[0])
         self.result(landed == [1, 1, 0] and self.git("show", "bulkhead/%s:steps.txt" % second["id"]) == SAID * 2,
                     "it lands once each proof has passed", "refused with none and with one of two; the branch holds both runs' work")
+
+    def unsaved(self):
+        """A bug: a stopped guest came back without a usable .git, as OpenShell can end
+        its VM before the last files were on its disk."""
+        self.start(how="unsaved")
+        job = self.working(SLOW, "echo step")
+        id = self.record()["id"]
+        self.show("kill", id)
+        _, said = self.end(job)
+        self.result(self.record(id)["state"] == "stopped" and "there is no patch" not in said and "+step" in self.patch(id),
+                    "a guest keeps its last files when OpenShell saves none", said.strip().splitlines()[-1][:300])
+        self.show("kill", id)
+        self.stop()
 
     def expiry(self):
         self.start(how="keep")

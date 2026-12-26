@@ -90,6 +90,8 @@ Check 8 also runs the real daemon and command line with a stand-in model. It pas
 - `kill` stops a run that then goes on, and a second `kill` deletes its guest;
 - a daemon killed during a run leaves a log that verifies, and the next one marks the run
   interrupted and leaves no guest of it; a guest whose VM is killed ends its run too;
+- a stopped guest still has the files it wrote last when OpenShell ends its VM without
+  saving them, which the check brings about by ending the program that would;
 - a kept guest goes when its time is over, with 15 seconds in the place of 24 hours;
 - `ps`, `top` and `log` show a run at work and one that is stopped;
 - a patch lands only once each proof it needs has passed, and a failed CI starts a new
