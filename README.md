@@ -360,7 +360,8 @@ shown, and `land` refuses it until all of that has passed:
 
 Claude Code names them when it hands in its work, or else at the end of what it says last.
 If it does neither, the patch needs `ci`. A guest could leave out what it should name, so
-`run -proof` sets what a patch needs whatever the guest says.
+`run -proof` sets what a patch needs whatever the guest says. Include `studio` in
+`run -proof` when a manual app check must pass before the patch can land.
 
 Bulkhead cannot see these checks. Whoever makes one, a person or an agent on the Mac,
 takes the branch `bulkhead-proof/RUN` and then says what came of it:
