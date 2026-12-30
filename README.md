@@ -11,12 +11,13 @@ website.
 ## Run something
 
 It needs a Mac with Apple silicon, about 10 GB of free disk and
-`brew install e2fsprogs go`.
+`brew install e2fsprogs go`. Replace `~/code/project` with the path to your Git
+project.
 
 ```sh
 go build -o bulkhead ./cmd/bulkhead
 ./bulkhead daemon -pay plan                       # leave it running; see "Paying with a Claude plan"
-./bulkhead run ~/code/game "Fix the failing test" # in another terminal
+./bulkhead run ~/code/project "Fix a broken test" # in another terminal
 ./bulkhead asks                                   # what the run wants from you, if anything
 ./bulkhead review RUN                             # RUN is the name that run printed
 ./bulkhead proof RUN                              # what it still needs before it lands
@@ -32,7 +33,7 @@ Interrupting it stops the run, as `kill` does.
 | `-dollars` | 2 |
 | `-steps`, the requests to the model | 200 |
 | `-minutes` | 60 |
-| `-proof ci,studio,mac` | what Claude Code says; see "Proof" |
+| `-proof ci,mac` | what Claude Code says; see "Proof" |
 | `-model` | `claude-opus-5-6` |
 | `-commit` | `HEAD` |
 | `-profile` | `sealed`; see "What a run may reach" |
@@ -52,8 +53,8 @@ Each run has a profile. Whatever it does not name is refused.
 | `attended` | yes | those, and each you approve for the run | only what you approve for the run |
 
 ```sh
-./bulkhead run -profile fetch ~/code/game "Move to the newest version of the parser"
-./bulkhead run -profile attended -allow "POST api.example.com/v1/issues" ~/code/game "..."
+./bulkhead run -profile fetch ~/code/project "Move to the newest version of the parser"
+./bulkhead run -profile attended -allow "POST api.example.com/v1/issues" ~/code/project "..."
 ./bulkhead profile RUN sealed     # change a run that is going on
 ```
 
@@ -354,19 +355,21 @@ shown, and `land` refuses it until all of that has passed:
 | Proof | Is |
 | --- | --- |
 | `ci` | the project's own hosted checks |
-| `studio` | a check in Roblox Studio |
 | `mac` | a build or a check on a real Mac |
+| `studio` | a check done by hand in an app the guest cannot run, such as a game editor |
 
 Claude Code names them when it hands in its work, or else at the end of what it says last.
 If it does neither, the patch needs `ci`. A guest could leave out what it should name, so
-`run -proof` sets what a patch needs whatever the guest says.
+`run -proof` sets what a patch needs whatever the guest says. Include `studio` in
+`run -proof` when a manual app check must pass before the patch can land.
 
 Bulkhead cannot see these checks. Whoever makes one, a person or an agent on the Mac,
 takes the branch `bulkhead-proof/RUN` and then says what came of it:
 
 ```sh
-bulkhead proof RUN studio passed
 bulkhead proof RUN ci passed
+bulkhead proof RUN mac passed
+bulkhead proof RUN studio passed
 bulkhead proof RUN ci failed < output.txt
 ```
 
@@ -499,6 +502,6 @@ lets it run.
 | --- | --- |
 | `scripts/check.sh`: format, modules, build and vet | GitHub, or by hand anywhere |
 | The tests, also in `scripts/check.sh` | GitHub, or by hand on Linux |
-| [VM checks](vmcheck/README.md) | by hand, on the owner's Mac |
+| [VM checks](vmcheck/README.md) | by hand, on a Mac with Apple silicon |
 
 On a person's Mac `scripts/check.sh` leaves the tests out and says so.
