@@ -136,14 +136,14 @@ type ProofKind string
 const (
 	// CI is the project's own hosted checks.
 	CI ProofKind = "ci"
-	// Studio is a check in Roblox Studio.
-	Studio ProofKind = "studio"
+	// App is a check in an app the guest cannot run.
+	App ProofKind = "app"
 	// Mac is a build or a check on a real Mac.
 	Mac ProofKind = "mac"
 )
 
 // ProofKinds is every kind of proof.
-var ProofKinds = []ProofKind{CI, Studio, Mac}
+var ProofKinds = []ProofKind{CI, App, Mac}
 
 // ErrRefused means a change would break a rule of the run's life.
 var ErrRefused = errors.New("refused")

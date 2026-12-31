@@ -162,11 +162,11 @@ class Life(guest.Check):
                     said.strip().splitlines()[-1][:300])
 
     def proof(self):
-        status, said = self.goal(STEP + " SAY<<Proof needed: ci, studio>>")
+        status, said = self.goal(STEP + " SAY<<Proof needed: ci, app>>")
         first = self.record()
         refused, why = self.show("land", first["id"])
         self.show("proof", first["id"])
-        self.result(status == 0 and "needs proof: ci, studio" in said and refused == 1 and "needs its ci proof" in why,
+        self.result(status == 0 and "needs proof: ci, app" in said and refused == 1 and "needs its ci proof" in why,
                     "a patch does not land without its proof", why.strip())
         failure = "FAIL star.spec: expected 2 steps, got 1"
         status, said = self.end(self.begin("proof", first["id"], "ci", "failed", input="ok\n" * 1000 + failure + "\n"))
@@ -178,7 +178,7 @@ class Life(guest.Check):
                     refused == 1 and second["id"] in why, "failed CI goes into a new guest", "the new run started from the failed patch and read the "
                     "check's output; " + why.strip())
         landed = [self.show("land", second["id"])[0]]
-        for kind in "ci", "studio":
+        for kind in "ci", "app":
             self.show("proof", second["id"], kind, "passed")
             landed.append(self.show("land", second["id"])[0])
         self.result(landed == [1, 1, 0] and self.git("show", "bulkhead/%s:steps.txt" % second["id"]) == SAID * 2,

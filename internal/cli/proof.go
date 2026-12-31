@@ -15,12 +15,12 @@ import (
 	"github.com/vinhyard/bulkhead/internal/workspace"
 )
 
-// proofKinds reads a list such as "ci,studio".
+// proofKinds reads a list such as "ci,app".
 func proofKinds(list string) (kinds []ledger.ProofKind, err error) {
 	for _, word := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' }) {
 		kind := ledger.ProofKind(word)
 		if !slices.Contains(ledger.ProofKinds, kind) {
-			return nil, fmt.Errorf("there is no proof %q; use ci, studio or mac", word)
+			return nil, fmt.Errorf("there is no proof %q; use ci, app or mac", word)
 		}
 		kinds = append(kinds, kind)
 	}
@@ -39,7 +39,7 @@ func proof(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	}
 	id, kind, came := flags.Arg(0), ledger.ProofKind(flags.Arg(1)), flags.Arg(2)
 	if state == "" || flags.NArg() != 1 && (flags.NArg() != 3 || !slices.Contains(ledger.ProofKinds, kind) || came != "passed" && came != "failed") {
-		fmt.Fprintf(stderr, "bulkhead: proof needs a run, and to report a check also ci, studio or mac and passed or failed\n\n%s", usage)
+		fmt.Fprintf(stderr, "bulkhead: proof needs a run, and to report a check also ci, app or mac and passed or failed\n\n%s", usage)
 		return exitUsage
 	}
 	var fix *run.Request

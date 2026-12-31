@@ -34,8 +34,8 @@
         "summary": {"type": "string", "description": "What you did, and what the owner should know before using it."},
         "proof": {
           "type": "array",
-          "items": {"type": "string", "enum": ["ci", "studio", "mac"]},
-          "description": "The checks the patch still needs because you could not run them here: ci for the project's own hosted checks, studio for a check in Roblox Studio, mac for a build or a check on a real Mac. Empty if it needs none."
+          "items": {"type": "string", "enum": ["ci", "app", "mac"]},
+          "description": "The checks the patch still needs because you could not run them here: ci for the project's own hosted checks, app for a check in an app you cannot run here, mac for a build or a check on a real Mac. Empty if it needs none."
         }
       },
       "required": ["summary", "proof"],

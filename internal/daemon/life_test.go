@@ -508,16 +508,16 @@ func TestAKilledDaemon(t *testing.T) {
 	}
 }
 
-// Goal: "each patch says what proof it still needs (CI, Studio, a real Mac)", and
+// Goal: "each patch says what proof it still needs (CI, an app, a real Mac)", and
 // "a run is not landed until its stated proof passes".
 func TestAPatchLandsWithItsProof(t *testing.T) {
 	for _, c := range []struct{ name, asked, result, needs string }{
-		{"stated", "", "I fixed the star.\n\n**Proof needed:** Studio, CI", "ci studio"},
+		{"stated", "", "I fixed the star.\n\n**Proof needed:** App, CI", "ci app"},
 		{"none", "", "Proof needed: none", ""},
 		{"nothing said", "", "I fixed the star.", "ci"},
 		{"something else said", "", "Proof needed: a look from you", "ci"},
-		{"only the last counts", "", "Proof needed: studio\nI built it after all.\nProof needed: mac", "mac"},
-		{"asked by the owner", "studio", "Proof needed: none", "studio"},
+		{"only the last counts", "", "Proof needed: app\nI built it after all.\nProof needed: mac", "mac"},
+		{"asked by the owner", "app", "Proof needed: none", "app"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := newSite(t)
@@ -562,20 +562,20 @@ func (i interrupts) Read(p []byte) (int, error) {
 	return i.Reader.Read(p)
 }
 
-// Goal: "Failed CI goes into a new guest run". A failed check in Studio does not:
+// Goal: "Failed CI goes into a new guest run". A failed check in an app does not:
 // whoever made it looks into it.
 func TestAFailedCIStartsARunThatFixesIt(t *testing.T) {
 	s := newSite(t)
 	s.work = func(_ context.Context, a agent) int {
 		workspacetest.Write(t, a.folder, "star.txt", "brokn\n", 0o644)
-		return a.ends("Proof needed: ci, studio")
+		return a.ends("Proof needed: ci, app")
 	}
 	s.start()
 	first := s.name(s.must("run", s.project, "Fix the star over the shop"))
 
-	s.must("proof", first, "studio", "failed")
+	s.must("proof", first, "app", "failed")
 	if len(s.records()) != 1 {
-		t.Error("a failed check in Studio started a run")
+		t.Error("a failed check in an app started a run")
 	}
 	s.refused("the output of the failed check is missing", "proof", first, "ci", "failed")
 
@@ -613,7 +613,7 @@ func TestAFailedCIStartsARunThatFixesIt(t *testing.T) {
 		}
 	}
 	// It holds the first patch too, so it needs what that one needed.
-	for _, kind := range []string{"ci", "studio"} {
+	for _, kind := range []string{"ci", "app"} {
 		s.refused("still needs its "+kind+" proof", "land", third)
 		s.must("proof", third, kind, "passed")
 	}
