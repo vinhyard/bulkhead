@@ -86,11 +86,11 @@ func (l *Ledger) All(ctx context.Context) ([]Run, error) {
 	var all []Run
 	for rows.Next() {
 		var record string
-		var r Run
 		if err := rows.Scan(&record); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(record), &r); err != nil {
+		r, err := read(record)
+		if err != nil {
 			return nil, fmt.Errorf("run records: %w", err)
 		}
 		all = append(all, r)
@@ -140,9 +140,32 @@ func get(ctx context.Context, from interface {
 	if err != nil {
 		return Run{}, err
 	}
+	r, err := read(record)
+	if err != nil {
+		return Run{}, fmt.Errorf("run record %s: %w", id, err)
+	}
+	return r, nil
+}
+
+// oldApp is what earlier versions called App.
+const oldApp ProofKind = "studio"
+
+// read reads one stored record. An old name is replaced here and nowhere else, so
+// that old runs can still land while owners and guests can use only the new name.
+func read(record string) (Run, error) {
 	var r Run
 	if err := json.Unmarshal([]byte(record), &r); err != nil {
-		return Run{}, fmt.Errorf("run record %s: %w", id, err)
+		return Run{}, err
+	}
+	for i, kind := range r.Require {
+		if kind == oldApp {
+			r.Require[i] = App
+		}
+	}
+	for i, proof := range r.Proof {
+		if proof.Kind == oldApp {
+			r.Proof[i].Kind = App
+		}
 	}
 	return r, nil
 }

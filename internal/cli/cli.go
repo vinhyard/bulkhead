@@ -42,7 +42,7 @@ const usage = `usage: bulkhead <command>
     -dollars 2              the most the run may spend
     -steps 200              the most requests it may send to the model
     -minutes 60             the most minutes Claude Code may work
-    -proof ci,studio,mac    checks the patch needs, whatever Claude Code says
+    -proof ci,app,mac       checks the patch needs, whatever Claude Code says
     -profile sealed         sealed: the model and nothing else
                             fetch: reads the websites on the allowlist too
                             attended: does what you approve with -allow too
@@ -71,7 +71,7 @@ const usage = `usage: bulkhead <command>
   review RUN                show a run's patch, scripts, CI and hooks first
   proof RUN                 show what the patch still needs, and put it on a branch
                             where that can be checked
-  proof RUN ci|studio|mac passed|failed
+  proof RUN ci|app|mac passed|failed
                             say what came of a check; a failed ci reads the check's
                             output from standard input and starts a run that fixes it
   land RUN                  put a run's patch on a new branch of its project
@@ -216,7 +216,7 @@ func runGoal(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&asked.Model, "model", gateway.DefaultModel, "the model to use")
 	flags.StringVar(&asked.Commit, "commit", "HEAD", "the commit of the project to start from")
 	limits := limitFlags(flags, asked.Limits)
-	proof := flags.String("proof", "", "checks the patch needs, whatever Claude Code says: ci, studio, mac")
+	proof := flags.String("proof", "", "checks the patch needs, whatever Claude Code says: ci, app, mac")
 	profile := flags.String("profile", string(policy.Sealed), "what the run may reach: sealed, fetch or attended")
 	flags.Func("allow", "a website or an action to approve for this run", func(approval string) error {
 		asked.Rules.Approved = append(asked.Rules.Approved, approval)

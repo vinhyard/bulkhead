@@ -28,8 +28,8 @@ func newRun() Run {
 		Created: time.Date(2026, 12, 24, 22, 26, 39, 0, time.UTC),
 		Limits:  Limits{Cost: 2_000_000, Steps: 200, Time: 45 * time.Minute},
 		Spent:   Spent{Cost: 820_013, Estimated: true, Steps: 31, Time: 98 * time.Second},
-		Require: []ProofKind{Studio},
-		Proof:   []Proof{{Kind: CI, Passed: true}, {Kind: Studio}},
+		Require: []ProofKind{App},
+		Proof:   []Proof{{Kind: CI, Passed: true}, {Kind: App}},
 	}
 }
 
@@ -79,7 +79,7 @@ func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 	if err := l.Add(t.Context(), stopped); err != nil {
 		t.Fatal(err)
 	}
-	passStudio := func(r *Run) error { r.Proof[1].Passed = true; return nil }
+	passApp := func(r *Run) error { r.Proof[1].Passed = true; return nil }
 
 	for _, step := range []struct {
 		what    string
@@ -90,8 +90,8 @@ func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 	}{
 		{"land while running", "r1", setState(Landed), true, Running},
 		{"finish", "r1", setState(Done), false, Done},
-		{"land without the Studio proof", "r1", setState(Landed), true, Done},
-		{"pass the Studio proof", "r1", passStudio, false, Done},
+		{"land without the app proof", "r1", setState(Landed), true, Done},
+		{"pass the app proof", "r1", passApp, false, Done},
 		{"land", "r1", setState(Landed), false, Landed},
 		{"crash", "r2", setState(Interrupted), false, Interrupted},
 		{"resume after a crash", "r2", setState(Running), true, Interrupted},
@@ -108,6 +108,43 @@ func TestARunCannotSkipARuleOfItsLife(t *testing.T) {
 		if got, err := l.Get(t.Context(), step.id); err != nil || got.State != step.after {
 			t.Errorf("%s: state is %s (error %v), want %s", step.what, got.State, err, step.after)
 		}
+	}
+}
+
+// Asked for with the new name of the proof "studio", which is "app": a run saved
+// under the old name can still be read, and lands once that proof has passed.
+func TestARunSavedWithTheOldProofNameCanLand(t *testing.T) {
+	l, _ := openTemp(t)
+	const saved = `{"id": "r1", "state": "done", "require": ["studio"], "proof": [{"kind": "ci", "passed": true}, {"kind": "studio", "passed": false}]}`
+	if _, err := l.db.ExecContext(t.Context(), `INSERT INTO runs (id, record) VALUES (?, ?)`, "r1", saved); err != nil {
+		t.Fatal(err)
+	}
+	require, proof := []ProofKind{App}, []Proof{{Kind: CI, Passed: true}, {Kind: App}}
+	got, err := l.Get(t.Context(), "r1")
+	if err != nil || !reflect.DeepEqual(got.Require, require) || !reflect.DeepEqual(got.Proof, proof) {
+		t.Errorf("Get: requires %v and needs %+v (error %v), want %v and %+v", got.Require, got.Proof, err, require, proof)
+	}
+	all, err := l.All(t.Context())
+	if err != nil || len(all) != 1 || !reflect.DeepEqual(all[0], got) {
+		t.Errorf("All: got %+v (error %v), want only %+v", all, err, got)
+	}
+
+	if err := l.Update(t.Context(), "r1", setState(Landed)); !errors.Is(err, ErrRefused) {
+		t.Errorf("landing without the app proof: got error %v, want %v", err, ErrRefused)
+	}
+	pass := func(r *Run) error {
+		for i := range r.Proof {
+			if r.Proof[i].Kind == App {
+				r.Proof[i].Passed = true
+			}
+		}
+		return nil
+	}
+	if err := l.Update(t.Context(), "r1", pass); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Update(t.Context(), "r1", setState(Landed)); err != nil {
+		t.Errorf("landing with the app proof: %v", err)
 	}
 }
 
